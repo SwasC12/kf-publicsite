@@ -1,4 +1,4 @@
-import { Component, DestroyRef, computed, effect, inject, signal } from '@angular/core';
+import { Component, DestroyRef, computed, effect, inject, signal, untracked } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { CartService } from '@core/services/cart.service';
@@ -6,9 +6,8 @@ import { OrdersService } from '@core/services/orders.service';
 import { AuthService } from '@core/services/auth.service';
 import { CustomerService } from '@core/services/customer.service';
 import { SettingsService } from '@core/services/settings.service';
-import { Address, DeliveryMethod, Discount, emptyAddress } from '@core/models';
-import { discountError, computeDiscount, givesFreeDelivery, DiscountLine } from '@core/utils/discount';
-import { getAuthInstance } from '@core/firebase/firebase';
+import { QuoteService } from '@core/services/quote.service';
+import { Address, DeliveryMethod, emptyAddress } from '@core/models';
 import { SA_PROVINCES, formatPrice, isValidEmail, isValidPhone } from '@core/utils';
 import { IconComponent } from '@shared/components/icon/icon.component';
 
@@ -27,17 +26,16 @@ export class CheckoutComponent {
   readonly auth = inject(AuthService);
   readonly settings = inject(SettingsService);
   readonly cust = inject(CustomerService);
+  readonly quotes = inject(QuoteService);
 
   name = ''; email = ''; phone = ''; note = '';
   delivery: Address = emptyAddress();
   readonly method = signal<DeliveryMethod>('delivery');
   promo = '';
   referral = '';
-  readonly applied = signal<Discount | null>(null);
-  readonly promoError = signal<string | null>(null);
-  readonly promoBusy = signal(false);
-  /** Gender / category of the cart's products (from the promo check) so targeted codes re-check locally. */
-  private readonly productInfo = signal<Record<string, { gender?: string | null; category?: string | null }>>({});
+  /** The code the customer applied (kept until removed; the server decides if it wins). */
+  readonly code = signal('');
+  readonly promoBusy = computed(() => !!this.code() && this.quotes.loading());
   /** Fields the customer has left at least once — errors only show after that (or after submit). */
   readonly touched = signal<ReadonlySet<Field>>(new Set());
   readonly submitted = signal(false);
@@ -46,32 +44,47 @@ export class CheckoutComponent {
   readonly provinces = SA_PROVINCES;
 
   readonly threshold = computed(() => this.settings.settings().freeDeliveryThreshold ?? null);
-  /** Delivery fee before any promo code. */
-  readonly baseFee = computed(() => (this.method() === 'delivery' ? this.settings.deliveryFeeFor(this.cart.total()) : 0));
-  /** A free-delivery code is applied and there is a fee for it to waive. */
-  readonly freeDelivery = computed(() => givesFreeDelivery(this.applied()) && this.method() === 'delivery' && this.baseFee() > 0);
-  readonly fee = computed(() => (this.freeDelivery() ? 0 : this.baseFee()));
-  private lines(): DiscountLine[] {
-    const info = this.productInfo();
-    return this.cart.items().map((i) => ({
-      unitPrice: i.price,
-      qty: i.qty,
-      productId: i.productId,
-      sizeKey: i.sizeKey || null,
-      size: i.size || null,
-      gender: info[i.productId]?.gender ?? null,
-      category: info[i.productId]?.category ?? null,
-    }));
-  }
-  readonly discountAmount = computed(() => {
-    const d = this.applied();
-    return d ? computeDiscount(d, this.lines()) : 0;
+  /** Server quote (one discount per sale, gifts, hints) — null when it failed: plain prices then. */
+  readonly quote = this.quotes.quote;
+  readonly applied = computed(() => this.quote()?.applied ?? null);
+  /** Delivery fee before any promotion. */
+  readonly baseFee = computed(() => {
+    const q = this.quote();
+    return q ? q.deliveryFeeBefore : this.method() === 'delivery' ? this.settings.deliveryFeeFor(this.cart.total()) : 0;
   });
-  readonly grandTotal = computed(() => Math.max(0, this.cart.total() + this.fee() - this.discountAmount()));
+  /** A promotion waived the delivery fee. */
+  readonly freeDelivery = computed(() => (this.applied()?.deliveryWaived ?? 0) > 0);
+  readonly fee = computed(() => this.quote()?.deliveryFee ?? this.baseFee());
+  readonly subtotal = computed(() => this.quote()?.subtotal ?? this.cart.total());
+  readonly discountAmount = computed(() => this.quote()?.discount ?? 0);
+  readonly grandTotal = computed(() => this.quote()?.total ?? Math.max(0, this.cart.total() + this.fee()));
+  readonly gifts = computed(() => this.quote()?.gifts ?? []);
+  readonly hints = computed(() => this.quote()?.hints ?? []);
+  /** What the shopper sees for the applied offer: the code, else its name. */
+  readonly offerLabel = computed(() => {
+    const a = this.applied();
+    return a ? a.code || a.description || a.name : '';
+  });
+  /** The entered code is the one applied. */
+  readonly codeApplied = computed(() => !!this.code() && this.applied()?.code === this.code());
+  /** Why the entered code isn't applied (bad code, or a better offer already applies). */
+  readonly promoError = computed(() => (this.code() && !this.quotes.loading() ? this.quote()?.codeError ?? null : null));
+
+  saving(productId: string, sizeKey?: string | null): number {
+    return this.quotes.lineSaving(productId, sizeKey);
+  }
 
   price = formatPrice;
 
   constructor() {
+    // One quote per change of cart, code, delivery method or signed-in account (debounced).
+    effect(() => {
+      const items = this.cart.items();
+      const code = this.code();
+      const method = this.method();
+      const uid = this.auth.user()?.uid ?? null;
+      untracked(() => this.quotes.request(items, code, method, uid));
+    });
     // Lets global styles move floating widgets out of the way of the pay button.
     document.body.classList.add('on-checkout');
     inject(DestroyRef).onDestroy(() => document.body.classList.remove('on-checkout'));
@@ -112,46 +125,17 @@ export class CheckoutComponent {
     }
   }
 
-  async applyPromo(): Promise<void> {
+  applyPromo(): void {
     const code = this.promo.trim().toUpperCase();
-    if (!code || this.promoBusy()) return;
-    this.promoError.set(null);
-    this.promoBusy.set(true);
-    try {
-      // Validated on the server; codes are no longer readable from the browser.
-      // The ID token lets the server check once-per-customer / first-order codes.
-      const user = getAuthInstance().currentUser;
-      const token = user ? await user.getIdToken().catch(() => '') : '';
-      const res = await fetch('/api/validate-promo', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
-        body: JSON.stringify({
-          code,
-          items: this.cart.items().map((i) => ({ productId: i.productId, sizeKey: i.sizeKey || '', qty: i.qty })),
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.discount) {
-        this.applied.set(null);
-        this.promoError.set(data.error || 'Could not check that code.');
-        return;
-      }
-      this.productInfo.set(data.products && typeof data.products === 'object' ? data.products : {});
-      const d: Discount = { ...(data.discount as Discount), code };
-      const err = discountError(d, this.lines(), 'online');
-      if (err) { this.applied.set(null); this.promoError.set(err); return; }
-      this.applied.set(d);
-    } catch {
-      this.promoError.set('Could not check that code.');
-    } finally {
-      this.promoBusy.set(false);
-    }
+    if (!code) return;
+    this.promo = code;
+    this.code.set(code);
   }
-  clearPromo(): void { this.applied.set(null); this.productInfo.set({}); this.promo = ''; this.promoError.set(null); }
+  clearPromo(): void { this.code.set(''); this.promo = ''; }
 
   feeLabel(): string {
     const f = this.settings.deliveryFeeFor(this.cart.total());
-    return f === 0 || givesFreeDelivery(this.applied()) ? 'Free' : formatPrice(f);
+    return f === 0 || this.applied()?.freeDelivery ? 'Free' : formatPrice(f);
   }
 
   hasAccountAddresses(): boolean {
@@ -187,7 +171,9 @@ export class CheckoutComponent {
       this.auth.user()?.uid ?? null,
       this.method(),
       this.fee(),
-      this.applied()?.code,
+      // A code the server already said can't be used is not sent (it would only
+      // refuse the order). A code beaten by a better offer is harmless either way.
+      this.quote()?.codeError && !this.codeApplied() ? undefined : this.code() || undefined,
       this.discountAmount(),
       this.referral.trim(),
     );

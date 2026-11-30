@@ -918,6 +918,8 @@ input[readonly] { background: var(--surface-2); }
 .summary-name { display: flex; flex-direction: column; line-height: 1.35; min-width: 0; overflow-wrap: anywhere; }
 .summary-name small { color: var(--ink-dim); font-size: var(--fs-xs); }
 .summary-amt { font-variant-numeric: tabular-nums; }
+.summary-amt .was { color: var(--ink-dim); font-size: var(--fs-xs); margin-right: 4px; }
+.line-saving { color: var(--ok); font-size: var(--fs-xs); font-weight: 600; }
 .totals { margin: 0; padding-top: var(--s-3); border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: var(--s-2); }
 .totals > div { display: flex; justify-content: space-between; gap: var(--s-3); font-size: var(--fs-sm); }
 .totals dt { color: var(--ink-dim); }

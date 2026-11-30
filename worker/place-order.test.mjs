@@ -12,7 +12,9 @@ const pem = '-----BEGIN PRIVATE KEY-----\n' + b64 + '\n-----END PRIVATE KEY-----
 const sa = JSON.stringify({ project_id: 'test-project', client_email: 'svc@test.iam.gserviceaccount.com', private_key: pem });
 
 const products = {
-  p1: { gender: { stringValue: 'Women' }, category: { stringValue: 'Floral' }, name: { stringValue: 'Olympea' }, price: { integerValue: '100' }, stockQty: { integerValue: '5' }, inStock: { booleanValue: true }, active: { booleanValue: true }, size: { stringValue: '50ml' } },
+  p1: { gender: { stringValue: 'Women' }, category: { stringValue: 'Floral' }, name: { stringValue: 'Olympea' }, price: { integerValue: '100' }, stockQty: { integerValue: '5' }, inStock: { booleanValue: true }, active: { booleanValue: true }, size: { stringValue: '50ml' }, tags: { arrayValue: { values: [{ stringValue: 'summer' }] } } },
+  // A small bottle used as a free gift by a promotion.
+  p4: { name: { stringValue: 'Mini Vial' }, price: { integerValue: '40' }, stockQty: { integerValue: '3' }, inStock: { booleanValue: true }, active: { booleanValue: true } },
   p2: { name: { stringValue: 'Chloe' }, price: { integerValue: '50' }, stockQty: { integerValue: '1' }, inStock: { booleanValue: true }, active: { booleanValue: true } },
   p3: {
     gender: { stringValue: 'Men' }, category: { stringValue: 'Oud' },
@@ -58,7 +60,77 @@ const extraDiscounts = {
   CAPPED: D({ value: I(50), maxDiscount: I(15) }),
   ONCE: D({ value: I(10), oncePerCustomer: B(true) }),
   FIRST: D({ value: I(10), firstOrderOnly: B(true) }),
+  WEAK5: D({ type: { stringValue: 'fixed' }, value: I(5) }),
 };
+
+// ---- In-memory documents for the promotion collections and placed orders ----
+// (products / settings / discounts stay fixed so every check starts the same.)
+const STORED = ['orders', 'promotions', 'promoCodes', 'promoUsage', 'promoRedemptions'];
+const store = new Map(); // 'collection/id' -> { fields, updateTime }
+let tick = 0;
+let commits = [];
+let failCommits = 0;         // next N commits fail with ABORTED (contention)
+let beforeCommit = null;     // runs once just before the next commit is applied
+let storeOrdersInQueries = false;
+function enc(v) {
+  if (v === null || v === undefined) return { nullValue: null };
+  if (typeof v === 'boolean') return { booleanValue: v };
+  if (typeof v === 'number') return Number.isInteger(v) ? { integerValue: String(v) } : { doubleValue: v };
+  if (typeof v === 'string') return { stringValue: v };
+  if (Array.isArray(v)) return { arrayValue: { values: v.map(enc) } };
+  if (typeof v === 'object') return { mapValue: { fields: encFields(v) } };
+  return { nullValue: null };
+}
+function encFields(o) { const f = {}; for (const k of Object.keys(o)) if (o[k] !== undefined) f[k] = enc(o[k]); return f; }
+function dec(v) {
+  if (!v) return null;
+  if ('stringValue' in v) return v.stringValue;
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return Number(v.doubleValue);
+  if ('booleanValue' in v) return v.booleanValue;
+  if ('nullValue' in v) return null;
+  if ('timestampValue' in v) return Date.parse(v.timestampValue);
+  if (v.mapValue) return decFields(v.mapValue.fields || {});
+  if (v.arrayValue) return (v.arrayValue.values || []).map(dec);
+  return null;
+}
+function decFields(f) { const o = {}; for (const k of Object.keys(f || {})) o[k] = dec(f[k]); return o; }
+const putDoc = (path, obj) => store.set(path, { fields: encFields(obj), updateTime: 'u' + (++tick) });
+const getDoc = (path) => (store.has(path) ? decFields(store.get(path).fields) : null);
+const docPath = (nameOrUrl) => decodeURIComponent(String(nameOrUrl).split('/documents/').pop().split('?')[0]);
+const isStored = (path) => STORED.includes(path.split('/')[0]) && path.split('/').length === 2 && !/^orders\/ord_[a-z]+$/.test(path); // fixed fixture orders above
+const getPath = (obj, path) => path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
+
+function applyCommit(body) {
+  const writes = body.writes || [];
+  for (const w of writes) {
+    if (!w.update) continue;
+    const path = docPath(w.update.name);
+    if (!isStored(path)) continue;
+    const cur = store.get(path);
+    const cd = w.currentDocument;
+    if (cd && ((cd.exists === false && cur) || (cd.exists === true && !cur) || (cd.updateTime && (!cur || cur.updateTime !== cd.updateTime)))) {
+      return { code: 400, message: 'FAILED_PRECONDITION: ' + path, status: 'FAILED_PRECONDITION' };
+    }
+  }
+  for (const w of writes) {
+    if (!w.update) continue;
+    const path = docPath(w.update.name);
+    if (!isStored(path)) continue;
+    const cur = store.get(path);
+    let fields = w.updateMask ? { ...(cur ? cur.fields : {}) } : {};
+    if (w.updateMask) {
+      for (const fp of w.updateMask.fieldPaths) {
+        if (w.update.fields[fp] !== undefined) fields[fp] = w.update.fields[fp]; else delete fields[fp];
+      }
+    } else fields = { ...w.update.fields };
+    for (const t of w.updateTransforms || []) {
+      if (t.increment) fields[t.fieldPath] = enc((Number(dec(fields[t.fieldPath])) || 0) + Number(dec(t.increment)));
+    }
+    store.set(path, { fields, updateTime: 'u' + (++tick) });
+  }
+  return null;
+}
 let lastCommit = null;
 let patches = [];
 let yocoStatus = 'completed';
@@ -72,11 +144,25 @@ globalThis.fetch = async function (input, opts) {
   const url = String(input);
   calls.push({ url, opts });
   const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json' } });
+  if (opts && opts.method === 'PATCH') {
+    const body = JSON.parse(opts.body);
+    patches.push({ url, body });
+    const path = docPath(url);
+    if (isStored(path)) {
+      const mask = [...new URL(url).searchParams.getAll('updateMask.fieldPaths')];
+      const cur = store.get(path);
+      const fields = { ...(cur ? cur.fields : {}) };
+      for (const fp of mask) { if (body.fields[fp] !== undefined) fields[fp] = body.fields[fp]; else delete fields[fp]; }
+      store.set(path, { fields, updateTime: 'u' + (++tick) });
+    }
+    return json({});
+  }
   if (url.includes('oauth2.googleapis.com/token')) return json({ access_token: 'tok', expires_in: 3600 });
   if (url.includes('/settings/store')) return json({ name: 'settings/store', updateTime: 't1', fields: settings });
   if (url.includes('/products/p1')) return json({ name: 'products/p1', updateTime: 't1', fields: products.p1 });
   if (url.includes('/products/p2')) return json({ name: 'products/p2', updateTime: 't1', fields: products.p2 });
   if (url.includes('/products/p3')) return json({ name: 'products/p3', updateTime: 't1', fields: products.p3 });
+  if (url.includes('/products/p4')) return json({ name: 'products/p4', updateTime: 't1', fields: products.p4 });
   if (url.includes('/discounts/SAVE10')) return json({ name: 'discounts/SAVE10', updateTime: 't1', fields: discount });
   const dm = url.match(/\/discounts\/([A-Z0-9]+)/);
   if (dm && extraDiscounts[dm[1]]) return json({ name: 'discounts/' + dm[1], updateTime: 't1', fields: extraDiscounts[dm[1]] });
@@ -84,25 +170,45 @@ globalThis.fetch = async function (input, opts) {
   if (url.includes('/orderStatus/')) return json({ error: { code: 404, message: 'not found', status: 'NOT_FOUND' } }, 404);
   if (url.includes('payments.yoco.com/api/checkouts/')) return json({ id: 'ch_1', status: yocoStatus });
   if (url.includes('payments.yoco.com/api/checkouts')) return json({ id: 'ch_1', redirectUrl: 'https://pay.yoco.com/c/ch_1' });
-  if (opts && opts.method === 'PATCH') { patches.push({ url, body: JSON.parse(opts.body) }); return json({}); }
   if (url.includes(':runQuery')) {
     const q = JSON.parse(opts.body);
     queries.push(q);
     const ff = q.structuredQuery.where.fieldFilter;
-    if (q.structuredQuery.from[0].collectionId !== 'orders') return json([]);
-    const want = ff.value.stringValue;
+    const coll = q.structuredQuery.from[0].collectionId;
+    const want = dec(ff.value);
+    const fromStore = (c) => [...store.entries()]
+      .filter(([k]) => k.startsWith(c + '/'))
+      .filter(([, d]) => getPath(decFields(d.fields), ff.field.fieldPath) === want)
+      .map(([k, d]) => ({ document: { name: 'projects/test-project/databases/(default)/documents/' + k, fields: d.fields, updateTime: d.updateTime } }));
+    if (coll === 'promotions') return json(fromStore('promotions'));
+    if (coll !== 'orders') return json([]);
     const rows = historyOrders.filter((o) => (ff.field.fieldPath === 'uid' ? o.uid === want : o.email === want));
     return json(rows.map((o) => ({ document: { name: 'x/orders/' + o.id, fields: {
       id: S(o.id), status: S(o.status), discountCode: o.code ? S(o.code) : { nullValue: null },
       uid: o.uid ? S(o.uid) : { nullValue: null },
       customer: { mapValue: { fields: { email: S(o.email || '') } } },
-    } } })));
+      ...(o.promotions ? { promotions: enc(o.promotions) } : {}),
+    } } })).concat(storeOrdersInQueries ? fromStore('orders') : []));
   }
   const od = url.match(/\/orders\/(ord_[a-z]+)/);
   if (od && orderDocs[od[1]]) return json({ name: 'orders/' + od[1], updateTime: 't1', fields: orderDocs[od[1]] });
+  if (/\/documents\/[^:]+$/.test(url.split('?')[0])) {
+    const path = docPath(url);
+    if (isStored(path)) {
+      const d = store.get(path);
+      if (!d) return json({ error: { code: 404, message: 'not found', status: 'NOT_FOUND' } }, 404);
+      return json({ name: 'projects/test-project/databases/(default)/documents/' + path, updateTime: d.updateTime, fields: d.fields });
+    }
+  }
   if (url.endsWith(':beginTransaction')) return json({ transaction: 'tx1' });
   if (url.endsWith(':commit')) {
-    lastCommit = JSON.parse(opts.body);
+    const body = JSON.parse(opts.body);
+    lastCommit = body;
+    commits.push(body);
+    if (failCommits > 0) { failCommits--; return json({ error: { code: 409, message: 'Transaction aborted', status: 'ABORTED' } }, 409); }
+    if (beforeCommit) { const f = beforeCommit; beforeCommit = null; f(); }
+    const err = applyCommit(body);
+    if (err) return json({ error: err }, 400);
     return json({ writeResults: [] });
   }
   if (url.includes('identitytoolkit.googleapis.com')) {
@@ -356,7 +462,13 @@ v = await promo('once', [{ productId: 'p1', qty: 1 }], adminAuth);
 check('once: signed-in customer who never used it is ok', v.res.status === 200 && v.data.amount === 10, v.data);
 o = await order('ONCE', [{ productId: 'p1', qty: 1 }], { email: 'used@example.com' });
 check('once: second use by email rejected', o.res.status === 400 && /already used/.test(o.data.error || ''), o.data);
-check('once: history read inside the transaction', queries.length > 0 && queries.every((q) => q.transaction === 'tx1'), queries.map((q) => q.transaction));
+{
+  // Order history is read inside the transaction; the promotion list is deliberately
+  // read outside it (so checkouts don't lock every active promotion).
+  const hist = queries.filter((q) => q.structuredQuery.from[0].collectionId === 'orders');
+  check('once: history read inside the transaction', hist.length > 0 && hist.every((q) => q.transaction === 'tx1'), hist.map((q) => q.transaction));
+  check('placement: promotion list read without locking', queries.filter((q) => q.structuredQuery.from[0].collectionId === 'promotions').every((q) => !q.transaction));
+}
 o = await order('ONCE', [{ productId: 'p1', qty: 1 }], { email: 'USED@example.com' });
 check('once: email match ignores case', o.res.status === 400 && /already used/.test(o.data.error || ''), o.data);
 o = await order('ONCE', [{ productId: 'p1', qty: 1 }], { email: 'cancelled@example.com' });
@@ -378,5 +490,173 @@ historyOrders = [];
 v = await promo('save10', [{ productId: 'p1', qty: 1 }, { productId: 'p3', sizeKey: 'size30', qty: 1 }]);
 check('old code: 10% of whole cart', v.res.status === 200 && v.data.amount === 20, v.data);
 
+// ---------- Promotion engine (automatic offers, new coupons, gifts, limits) ----------
+store.clear(); commits = []; historyOrders = []; storeOrdersInQueries = true;
+const promoDoc = (id, over) => putDoc('promotions/' + id, {
+  name: id, method: 'automatic', channels: ['online', 'pos'], state: 'active', usedCount: 0,
+  reward: { kind: 'percent', percent: 10, applyTo: 'qualifying' }, ...over,
+});
+async function quote(items, code, headers = {}, method = 'delivery') {
+  const r = await worker.fetch(request('/api/quote', { items, code, deliveryMethod: method }, { ...freshIp(), ...headers }), env);
+  return { res: r, data: await r.json() };
+}
+const storedOrder = (o) => getDoc('orders/' + o.data.order.id);
+const redemptionsFor = (orderId) => [...store.keys()].filter((k) => k.startsWith('promoRedemptions/' + orderId + '__'));
+let q;
+
+// 22. Automatic promotion: no code needed (R15 off 2+ "summer" bottles).
+promoDoc('auto15', { name: 'Summer R15', description: 'R15 off 2 summer scents', minQty: 2,
+  targeting: { include: { tags: ['summer'] } }, reward: { kind: 'fixed', amount: 15, applyTo: 'qualifying' } });
+q = await quote([{ productId: 'p1', qty: 1 }]);
+check('quote: near-miss hint for automatic offer', q.res.status === 200 && q.data.applied === null && q.data.hints.some((h) => /Add 1 more/.test(h)), q.data);
+q = await quote([{ productId: 'p1', qty: 2 }]);
+check('quote: automatic offer applied without a code', q.res.status === 200 && q.data.applied && q.data.applied.name === 'Summer R15' && q.data.applied.method === 'automatic' && q.data.discount === 15 && q.data.total === 245, q.data);
+check('quote: response shape', ['subtotal', 'deliveryFee', 'discount', 'total', 'applied', 'lineSavings', 'gifts', 'hints'].every((k) => k in q.data) &&
+  q.data.subtotal === 200 && q.data.deliveryFee === 60 && q.data.lineSavings.length === 1 && q.data.lineSavings[0].productId === 'p1' && q.data.lineSavings[0].amount === 15 &&
+  Array.isArray(q.data.applied.breakdown) && q.data.applied.description === 'R15 off 2 summer scents', q.data);
+o = await order('', [{ productId: 'p1', qty: 2 }]);
+check('order: automatic offer applied (200-15+60=245)', o.res.status === 200 && o.data.order.total === 245 && o.data.order.discountAmount === 15, o.data);
+check('order: promotions[] recorded, no discountCode', o.data.order && o.data.order.promotions.length === 1 && o.data.order.promotions[0].id === 'auto15' && o.data.order.promotions[0].method === 'automatic' && !o.data.order.discountCode, o.data.order);
+check('order: per-line saving on the item', o.data.order && o.data.order.items[0].discount === 15, o.data.order && o.data.order.items);
+check('order: promotion usedCount + redemption + usage written', getDoc('promotions/auto15').usedCount === 1 && redemptionsFor(o.data.order.id).length === 1 &&
+  getDoc('promoUsage/auto15__email:' + o.data.order.customer.email).count === 1, [getDoc('promotions/auto15'), redemptionsFor(o.data.order.id)]);
+check('order: promotionCounted + discountCounted set', o.data.order.promotionCounted === true && o.data.order.discountCounted === true);
+
+// 23. One discount per sale: the best single offer wins.
+q = await quote([{ productId: 'p1', qty: 2 }], 'save10');
+check('best wins: stronger code beats automatic (20 > 15)', q.data.applied && q.data.applied.code === 'SAVE10' && q.data.discount === 20 && !q.data.codeError, q.data);
+q = await quote([{ productId: 'p1', qty: 2 }], 'weak5');
+check('best wins: weaker code refused with reason', q.data.applied && q.data.applied.name === 'Summer R15' && /better offer already applies/i.test(q.data.codeError || ''), q.data);
+v = await promo('weak5', [{ productId: 'p1', qty: 2 }]);
+check('validate-promo: weaker code refused', v.res.status === 400 && /better offer/i.test(v.data.error || ''), v.data);
+o = await order('WEAK5', [{ productId: 'p1', qty: 2 }]);
+check('order: weaker code -> better automatic offer, code not counted', o.res.status === 200 && o.data.order.discountAmount === 15 && !o.data.order.discountCode && !lastCommit.writes.some((w) => w.update && w.update.name.includes('discounts/')), o.data.order);
+o = await order('SAVE10', [{ productId: 'p1', qty: 2 }]);
+check('order: one discount only (code 20, not 20+15)', o.res.status === 200 && o.data.order.discountAmount === 20 && o.data.order.promotions.length === 1 && o.data.order.promotions[0].id === 'legacy:SAVE10' && o.data.order.discountCode === 'SAVE10', o.data.order);
+
+// 24. New coupon through promoCodes, with a total use limit of 1.
+promoDoc('newc', { name: 'Launch 25', method: 'coupon', code: 'NEWCODE', channels: ['online'], limits: { totalUses: 1 },
+  reward: { kind: 'percent', percent: 25, applyTo: 'qualifying' } });
+putDoc('promoCodes/NEWCODE', { promotionId: 'newc' });
+q = await quote([{ productId: 'p1', qty: 2 }], 'newcode');
+check('new coupon: quote applies it (25% of 200)', q.data.applied && q.data.applied.code === 'NEWCODE' && q.data.discount === 50, q.data);
+v = await promo('newcode', [{ productId: 'p1', qty: 2 }]);
+check('validate-promo: new coupon in the old response shape', v.res.status === 200 && v.data.amount === 50 && v.data.discount.code === 'NEWCODE' && v.data.discount.type === 'fixed' && v.data.discount.value === 50 && !!v.data.products.p1, v.data);
+o = await order('NEWCODE', [{ productId: 'p1', qty: 2 }]);
+check('new coupon: order 200-50+60=210', o.res.status === 200 && o.data.order.total === 210 && o.data.order.discountCode === 'NEWCODE' && o.data.order.promotions[0].id === 'newc', o.data);
+check('new coupon: usedCount 1', getDoc('promotions/newc').usedCount === 1, getDoc('promotions/newc'));
+o = await order('NEWCODE', [{ productId: 'p1', qty: 2 }]);
+check('totalUses enforced at placement', o.res.status === 400 && /usage limit/.test(o.data.error || ''), o.data);
+q = await quote([{ productId: 'p1', qty: 2 }], 'newcode');
+check('totalUses: quote falls back to the automatic offer', q.data.applied && q.data.applied.name === 'Summer R15' && /usage limit/.test(q.data.codeError || ''), q.data);
+
+// 25. POS-only promotion is refused online.
+promoDoc('till', { name: 'Till only', method: 'coupon', code: 'TILL20', channels: ['pos'], reward: { kind: 'percent', percent: 20, applyTo: 'qualifying' } });
+putDoc('promoCodes/TILL20', { promotionId: 'till' });
+o = await order('TILL20', [{ productId: 'p1', qty: 1 }]);
+check('POS-only promotion refused online', o.res.status === 400 && /isn't valid online/.test(o.data.error || ''), o.data);
+q = await quote([{ productId: 'p1', qty: 1 }], 'till20');
+check('POS-only: quote reports the code error', q.res.status === 200 && /isn't valid online/.test(q.data.codeError || '') && q.data.discount === 0, q.data);
+
+// 26. Per-customer limit (by email and by signed-in uid).
+promoDoc('pc1', { name: 'Once each', method: 'coupon', code: 'ONCENEW', channels: ['online'], limits: { perCustomer: 1 },
+  reward: { kind: 'fixed', amount: 30, applyTo: 'qualifying' } });
+putDoc('promoCodes/ONCENEW', { promotionId: 'pc1' });
+o = await order('ONCENEW', [{ productId: 'p1', qty: 1 }], { email: 'pc@example.com' });
+check('perCustomer: first use ok', o.res.status === 200 && o.data.order.discountAmount === 30, o.data);
+o = await order('ONCENEW', [{ productId: 'p1', qty: 1 }], { email: 'PC@example.com' });
+check('perCustomer: second use by email refused', o.res.status === 400 && /already used/.test(o.data.error || ''), o.data);
+o = await order('ONCENEW', [{ productId: 'p1', qty: 1 }], { email: 'pcuid1@example.com', headers: adminAuth });
+check('perCustomer: signed-in first use ok', o.res.status === 200, o.data);
+check('perCustomer: usage keyed by uid', getDoc('promoUsage/pc1__uid:uid1') && getDoc('promoUsage/pc1__uid:uid1').count === 1, [...store.keys()].filter((k) => k.startsWith('promoUsage/pc1')));
+o = await order('ONCENEW', [{ productId: 'p1', qty: 1 }], { email: 'pcuid2@example.com', headers: adminAuth });
+check('perCustomer: second use by the same uid (new email) refused', o.res.status === 400 && /already used/.test(o.data.error || ''), o.data);
+q = await quote([{ productId: 'p1', qty: 1 }], 'oncenew');
+check('perCustomer: signed-out quote asks to sign in', /sign in/i.test(q.data.codeError || ''), q.data);
+q = await quote([{ productId: 'p1', qty: 1 }], 'oncenew', adminAuth);
+check('perCustomer: signed-in quote says already used', /already used/.test(q.data.codeError || ''), q.data);
+
+// 27. Race: another checkout by the same customer commits first -> retry sees it and refuses.
+promoDoc('pc2', { name: 'Once again', method: 'coupon', code: 'RACE', channels: ['online'], limits: { perCustomer: 1 },
+  reward: { kind: 'fixed', amount: 10, applyTo: 'qualifying' } });
+putDoc('promoCodes/RACE', { promotionId: 'pc2' });
+beforeCommit = () => {
+  putDoc('orders/rival', { id: 'rival', status: 'pending', customer: { email: 'racer@example.com' }, promotions: [{ id: 'pc2' }] });
+  putDoc('promoUsage/pc2__email:racer@example.com', { promotionId: 'pc2', key: 'email:racer@example.com', count: 1 });
+};
+o = await order('RACE', [{ productId: 'p1', qty: 1 }], { email: 'racer@example.com' });
+check('race: concurrent per-customer use refused after retry', o.res.status === 400 && /already used/.test(o.data.error || ''), o.data);
+check('race: no usedCount taken by the loser', (getDoc('promotions/pc2').usedCount || 0) === 0, getDoc('promotions/pc2'));
+
+// 28. Legacy once-per-customer still works with new-style orders (promotions[] = legacy:ONCE).
+o = await order('ONCE', [{ productId: 'p1', qty: 1 }], { email: 'legacyonce@example.com' });
+check('legacy once: first use ok, recorded as legacy:ONCE', o.res.status === 200 && o.data.order.promotions[0].id === 'legacy:ONCE' && o.data.order.discountCode === 'ONCE', o.data);
+o = await order('ONCE', [{ productId: 'p1', qty: 1 }], { email: 'legacyonce@example.com' });
+check('legacy once: second use refused', o.res.status === 400 && /already used/.test(o.data.error || ''), o.data);
+historyOrders = [{ id: 'hx', email: 'oldstyle@example.com', status: 'paid', promotions: [{ id: 'pc1' }] }];
+o = await order('ONCENEW', [{ productId: 'p1', qty: 1 }], { email: 'oldstyle@example.com' });
+check('perCustomer: history promotions[].id counts', o.res.status === 400 && /already used/.test(o.data.error || ''), o.data);
+historyOrders = [];
+
+// 29. Contention retry: the first commit aborts, the retry counts the promotion exactly once.
+store.delete('promotions/auto15');
+promoDoc('auto15', { name: 'Summer R15', minQty: 2, targeting: { include: { tags: ['summer'] } }, reward: { kind: 'fixed', amount: 15, applyTo: 'qualifying' } });
+failCommits = 1;
+o = await order('', [{ productId: 'p1', qty: 2 }]);
+check('retry: order placed after an aborted commit', o.res.status === 200 && o.data.order.discountAmount === 15, o.data);
+check('retry: promotion counted once, one redemption', getDoc('promotions/auto15').usedCount === 1 && redemptionsFor(o.data.order.id).length === 1, getDoc('promotions/auto15'));
+
+// 30. Free gift: added as a R0 line, stock reserved, released on expiry, re-taken on late payment.
+store.delete('promotions/auto15');
+promoDoc('gift1', { name: 'Free mini', minSpend: 250, reward: { kind: 'none' },
+  gifts: [{ productId: 'p4', name: 'Mini Vial', qty: 1, value: 40 }] });
+q = await quote([{ productId: 'p3', sizeKey: 'size100', qty: 1 }]);
+check('gift: quote lists the free gift', q.data.applied && q.data.applied.name === 'Free mini' && q.data.gifts.length === 1 && q.data.gifts[0].productId === 'p4' && q.data.total === 310, q.data);
+q = await quote([{ productId: 'p3', sizeKey: 'size50', qty: 1 }]);
+check('gift: hint when short of the spend', q.data.applied === null && q.data.hints.some((h) => /Spend R100 more/.test(h)), q.data);
+o = await order('', [{ productId: 'p3', sizeKey: 'size100', qty: 1 }]);
+const giftLine = o.data.order && o.data.order.items.find((i) => i.isGift);
+check('gift: order has a R0 gift line', o.res.status === 200 && !!giftLine && giftLine.productId === 'p4' && giftLine.price === 0 && giftLine.qty === 1 && o.data.order.total === 310, o.data);
+const giftStockWrite = lastCommit && lastCommit.writes.find((w) => w.update && w.update.name.endsWith('products/p4'));
+check('gift: gift stock reserved (3-1=2)', !!giftStockWrite && giftStockWrite.update.fields.stockQty.integerValue === '2', giftStockWrite);
+check('gift: promotion counted', getDoc('promotions/gift1').usedCount === 1 && redemptionsFor(o.data.order.id).length === 1);
+// Expire it: the checkout is older than 30 minutes and Yoco says unpaid.
+const giftOrderId = o.data.order.id;
+const aged = store.get('orders/' + giftOrderId);
+aged.fields.createdAt = enc(Date.now() - 3600000);
+yocoStatus = 'created'; patches = [];
+let waited = null;
+await worker.scheduled({}, env, { waitUntil: (p) => { waited = p; } });
+await waited;
+let saved = getDoc('orders/' + giftOrderId);
+check('expiry: order cancelled, promotion released', saved.status === 'cancelled' && saved.promotionCounted === false && getDoc('promotions/gift1').usedCount === 0, saved);
+check('expiry: usage + redemption released', getDoc('promoUsage/gift1__' + saved.promotionKey).count === 0 && getDoc(redemptionsFor(giftOrderId)[0]).released === true);
+check('expiry: gift stock restored', patches.some((x) => x.url.includes('/products/p4') && x.body.fields.stockQty && x.body.fields.stockQty.integerValue === '4'), patches.map((x) => x.url));
+// Late payment revives it: the promotion use is taken again.
+yocoStatus = 'completed'; patches = [];
+res = await worker.fetch(request('/api/confirm-payment', { orderId: giftOrderId }, freshIp()), env);
+data = await res.json();
+saved = getDoc('orders/' + giftOrderId);
+check('late payment: order revived and paid', data.status === 'paid' && saved.status === 'paid' && saved.promotionCounted === true, data);
+check('late payment: promotion re-taken', getDoc('promotions/gift1').usedCount === 1 && getDoc('promoUsage/gift1__' + saved.promotionKey).count === 1 && getDoc(redemptionsFor(giftOrderId)[0]).released === false);
+check('late payment: gift stock re-taken', patches.some((x) => x.url.includes('/products/p4') && x.body.fields.stockQty && x.body.fields.stockQty.integerValue === '2'), patches.map((x) => x.url));
+// Gift out of stock: the promotion gives nothing, so it isn't applied.
+products.p4.stockQty = { integerValue: '0' };
+q = await quote([{ productId: 'p3', sizeKey: 'size100', qty: 1 }]);
+check('gift: out of stock -> offer not applied', q.data.applied === null && q.data.gifts.length === 0, q.data);
+products.p4.stockQty = { integerValue: '3' };
+
+// 31. Legacy code released on payment failure and re-taken (old discounts bookkeeping still runs).
+store.delete('promotions/gift1');
+const yocoFetch = globalThis.fetch;
+globalThis.fetch = async (input, opts) => (String(input).endsWith('payments.yoco.com/api/checkouts')
+  ? new Response(JSON.stringify({ message: 'down' }), { status: 500 }) : yocoFetch(input, opts));
+patches = [];
+o = await order('SAVE10', [{ productId: 'p1', qty: 1 }]);
+globalThis.fetch = yocoFetch;
+check('payment unavailable: order released, legacy use given back', o.res.status === 502 &&
+  patches.some((x) => x.url.includes('/discounts/SAVE10') && x.body.fields.usedCount.integerValue === '0'), patches.map((x) => x.url));
+
+storeOrdersInQueries = false;
 console.log(failures === 0 ? 'ALL TESTS PASSED' : failures + ' TEST(S) FAILED');
 process.exit(failures === 0 ? 0 : 1);

@@ -28,6 +28,7 @@
                 <a class="cart-name" [routerLink]="['/product', i.productId]">{{ i.name }}</a>
                 @if (i.size) { <span class="p-size">{{ i.size }}</span> }
                 <span class="cart-price">{{ price(i.price) }} each</span>
+                @if (saving(i.productId, i.sizeKey); as off) { <span class="line-saving">You save {{ price(off) }}</span> }
               </div>
               <div class="qty-row small" role="group" [attr.aria-label]="'Quantity of ' + i.name">
                 <button type="button" class="qbtn" (click)="cart.setQty(i.productId, i.qty - 1, i.sizeKey)" [attr.aria-label]="'Decrease quantity of ' + i.name"><app-icon name="minus" [size]="14" /></button>
@@ -44,8 +45,15 @@
           <h2 class="summary-title" id="cart-summary-title">Summary</h2>
           <dl class="totals">
             <div><dt>Subtotal</dt><dd>{{ price(cart.total()) }}</dd></div>
+            @if (offer(); as a) {
+              @if (offerDiscount() > 0) { <div class="saving"><dt>{{ a.description || a.name }}</dt><dd>−{{ price(offerDiscount()) }}</dd></div> }
+            }
+            @for (g of gifts(); track g.productId + '|' + g.sizeKey) {
+              <div class="saving"><dt>Free gift: {{ g.qty }} × {{ g.name }}</dt><dd>Free</dd></div>
+            }
             <div><dt>Delivery</dt><dd class="dim">Calculated at checkout</dd></div>
           </dl>
+          @for (h of hints(); track h) { <p class="ship-hint">{{ h }}</p> }
           @if (threshold() && cart.total() < threshold()!) {
             <div class="ship-progress">
               <p class="ship-hint">Spend {{ price(threshold()! - cart.total()) }} more for free delivery.</p>

@@ -87,6 +87,10 @@ export interface OrderItem {
   size?: string;
   price: number;
   qty: number;
+  /** Free gift line (promotion or referral reward), price 0. */
+  isGift?: boolean;
+  /** This line's share of the order discount, rand. */
+  discount?: number;
 }
 
 export interface OrderContact {
@@ -114,6 +118,10 @@ export interface Order {
   subtotal?: number;
   discountCode?: string;
   discountAmount?: number;
+  /** Delivery fee a promotion waived. */
+  deliveryDiscount?: number;
+  /** The promotion applied (one discount per sale). */
+  promotions?: OrderPromotion[];
   items: OrderItem[];
   total: number;
   status: OrderStatus;
@@ -123,6 +131,51 @@ export interface Order {
   paidAt?: number;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface OrderPromotion {
+  id: string;
+  name: string;
+  code?: string | null;
+  method: 'coupon' | 'automatic';
+  amount: number;
+  deliveryWaived: number;
+}
+
+/** A free gift the applied promotion adds to the order. */
+export interface QuoteGift {
+  productId: string;
+  sizeKey: string;
+  name: string;
+  qty: number;
+  value: number;
+}
+
+/** POST /api/quote — the checkout shows exactly these numbers (the server reprices at placement). */
+export interface PriceQuote {
+  subtotal: number;
+  /** After any free-delivery promotion. */
+  deliveryFee: number;
+  /** Before promotions. */
+  deliveryFeeBefore: number;
+  discount: number;
+  total: number;
+  applied: {
+    name: string;
+    description?: string | null;
+    code: string | null;
+    method: 'coupon' | 'automatic';
+    discount: number;
+    deliveryWaived: number;
+    freeDelivery?: boolean;
+    breakdown: string[];
+    gifts: QuoteGift[];
+  } | null;
+  lineSavings: { productId: string; sizeKey: string; amount: number }[];
+  gifts: QuoteGift[];
+  hints: string[];
+  /** Why the entered code was not applied. */
+  codeError?: string;
 }
 
 export type DiscountMechanic = 'order' | 'item' | 'bundle';

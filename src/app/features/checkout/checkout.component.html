@@ -137,19 +137,20 @@
               <label for="co-promo">Promo code</label>
               <div class="inline-field">
                 <input id="co-promo" type="text" name="promo" [(ngModel)]="promo" class="upper" autocomplete="off"
-                       autocapitalize="characters" spellcheck="false" [readonly]="!!applied()"
+                       autocapitalize="characters" spellcheck="false" [readonly]="!!code()"
                        (keydown.enter)="$event.preventDefault(); applyPromo()" aria-describedby="co-promo-msg" />
-                @if (applied()) {
-                  <button type="button" class="btn" (click)="clearPromo()">Remove</button>
-                } @else {
-                  <button type="button" class="btn" (click)="applyPromo()" [disabled]="!promo.trim() || promoBusy()">
-                    {{ promoBusy() ? 'Checking…' : 'Apply' }}
+                @if (code()) {
+                  <button type="button" class="btn" (click)="clearPromo()" [disabled]="promoBusy()">
+                    {{ promoBusy() ? 'Checking…' : 'Remove' }}
                   </button>
+                } @else {
+                  <button type="button" class="btn" (click)="applyPromo()" [disabled]="!promo.trim()">Apply</button>
                 }
               </div>
               <div id="co-promo-msg" aria-live="polite">
-                @if (applied()) { <p class="field-ok"><app-icon name="check" [size]="14" /> {{ applied()!.code }} applied{{ discountAmount() > 0 ? ' — you save ' + price(discountAmount()) : '' }}{{ freeDelivery() ? (discountAmount() > 0 ? ' + free delivery' : ' — free delivery') : '' }}</p>
-                  @if (applied()!.freeDelivery && !freeDelivery() && discountAmount() === 0) {
+                @if (codeApplied() && !promoBusy()) {
+                  <p class="field-ok"><app-icon name="check" [size]="14" /> {{ code() }} applied{{ discountAmount() > 0 ? ' — you save ' + price(discountAmount()) : '' }}{{ freeDelivery() ? (discountAmount() > 0 ? ' + free delivery' : ' — free delivery') : '' }}{{ gifts().length ? ' + free gift' : '' }}</p>
+                  @if (applied()!.freeDelivery && !freeDelivery() && discountAmount() === 0 && !gifts().length) {
                     <p class="ship-hint">{{ method() === 'collection' ? 'This code gives free delivery — it has no effect on collection.' : 'Delivery is already free on this order.' }}</p>
                   }
                 }
@@ -214,20 +215,39 @@
                   <span class="summary-qty" aria-hidden="true">{{ i.qty }}</span>
                 </span>
                 <span class="summary-name">{{ i.name }}@if (i.size) { <small>{{ i.size }}</small> }<span class="sr-only">, quantity {{ i.qty }}</span></span>
-                <span class="summary-amt">{{ price(i.price * i.qty) }}</span>
+                @if (saving(i.productId, i.sizeKey); as off) {
+                  <span class="summary-amt"><s class="was">{{ price(i.price * i.qty) }}</s> {{ price(i.price * i.qty - off) }}</span>
+                } @else {
+                  <span class="summary-amt">{{ price(i.price * i.qty) }}</span>
+                }
+              </li>
+            }
+            @for (g of gifts(); track g.productId + '|' + g.sizeKey) {
+              <li class="summary-item no-thumb">
+                <span class="summary-name">{{ g.qty }} × {{ g.name }}<small>Free gift</small></span>
+                <span class="summary-amt">Free</span>
               </li>
             }
           </ul>
           <dl class="totals">
-            <div><dt>Subtotal</dt><dd>{{ price(cart.total()) }}</dd></div>
+            <div><dt>Subtotal</dt><dd>{{ price(subtotal()) }}</dd></div>
             @if (freeDelivery()) {
-              <div class="saving"><dt>Delivery ({{ applied()!.code }})</dt><dd><s>{{ price(baseFee()) }}</s> Free</dd></div>
+              <div class="saving"><dt>Delivery ({{ offerLabel() }})</dt><dd><s>{{ price(baseFee()) }}</s> Free</dd></div>
             } @else {
               <div><dt>{{ method() === 'collection' ? 'Collection' : 'Delivery' }}</dt><dd>{{ fee() === 0 ? 'Free' : price(fee()) }}</dd></div>
             }
-            @if (discountAmount() > 0) { <div class="saving"><dt>Discount ({{ applied()!.code }})</dt><dd>−{{ price(discountAmount()) }}</dd></div> }
+            @if (discountAmount() > 0) { <div class="saving"><dt>Discount ({{ offerLabel() }})</dt><dd>−{{ price(discountAmount()) }}</dd></div> }
             <div class="grand"><dt>Total</dt><dd>{{ price(grandTotal()) }}</dd></div>
           </dl>
+          @if (applied(); as a) {
+            @if (a.method === 'automatic') {
+              <p class="ship-hint ok"><app-icon name="check" [size]="14" /> {{ a.description || a.name }} applied automatically.</p>
+            }
+          }
+          @for (h of hints(); track h) { <p class="ship-hint">{{ h }}</p> }
+          @if (quotes.failed()) {
+            <p class="ship-hint">We couldn't check offers just now — any that apply are still taken off when you pay.</p>
+          }
           @if (method() === 'delivery' && fee() > 0 && threshold()) {
             <p class="ship-hint">Spend {{ price(threshold()! - cart.total()) }} more for free delivery.</p>
           }

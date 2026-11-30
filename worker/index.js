@@ -2,6 +2,11 @@
 // - Serves the static Angular app (via the ASSETS binding).
 // - POST /api/send-email sends transactional emails via Resend.
 //   The RESEND_API_KEY is a Worker secret (never exposed to the browser).
+// - Prices every cart with the shared promotion engine (shared/promotions).
+
+import {
+  priceCart, fromLegacyDiscount, legacyPromotionId, customerKey, redemptionId, usageId, giftKey, toRand,
+} from "../shared/promotions/engine.ts";
 
 const FROM_HELLO = 'Kauā Fragrances <hello@kauafragrances.co.za>';
 const FROM_ORDERS = 'Kauā Fragrances <orders@kauafragrances.co.za>';
@@ -49,6 +54,7 @@ export default {
       }
       if (url.pathname === "/api/place-order") return cors(await handlePlaceOrder(request, env), request);
       if (url.pathname === "/api/validate-promo") return cors(await handleValidatePromo(request, env), request);
+      if (url.pathname === "/api/quote") return cors(await handleQuote(request, env), request);
       if (url.pathname === "/api/lookup-order") return cors(await handleLookupOrder(request, env), request);
       if (url.pathname === "/api/my-orders") return cors(await handleMyOrders(request, env), request);
       if (url.pathname === "/api/confirm-payment") return cors(await handleConfirmPayment(request, env), request);
@@ -590,6 +596,60 @@ async function bumpDiscount(fs, code, delta) {
   } catch (e) { /* best effort */ }
 }
 
+/**
+ * Give an order's promotion use back (-1) or take it again (+1).
+ * Old codes (legacy:CODE) adjust discounts/{CODE}.usedCount as before; new
+ * promotions adjust promotions/{id}.usedCount and the customer's promoUsage
+ * count (atomic increments), and mark the redemption released / active.
+ * Best effort, like bumpDiscount: never blocks the status change.
+ */
+async function adjustPromotions(fs, order, delta) {
+  const now = Date.now();
+  for (const e of order.promotions || []) {
+    if (!e || !e.id) continue;
+    const id = String(e.id);
+    if (id.indexOf("legacy:") === 0) {
+      await bumpDiscount(fs, e.code || id.slice(7), delta);
+      continue;
+    }
+    try {
+      await fs.commit(null, [{
+        update: { name: fs.docRoot + "/promotions/" + id, fields: {} },
+        updateMask: { fieldPaths: [] },
+        updateTransforms: [{ fieldPath: "usedCount", increment: toFs(delta) }],
+        currentDocument: { exists: true },
+      }]);
+    } catch (err) { /* promotion deleted: nothing to adjust */ }
+    if (order.promotionKey) {
+      try {
+        await fs.commit(null, [{
+          update: {
+            name: fs.docRoot + "/promoUsage/" + usageId(id, order.promotionKey),
+            fields: mapFields({ promotionId: id, key: order.promotionKey, updatedAt: now }),
+          },
+          updateMask: { fieldPaths: ["promotionId", "key", "updatedAt"] },
+          updateTransforms: [{ fieldPath: "count", increment: toFs(delta) }],
+        }]);
+      } catch (err) { /* best effort */ }
+    }
+    if (order.id) {
+      try {
+        const fields = { released: delta < 0, releasedAt: delta < 0 ? now : null, updatedAt: now };
+        await fs.commit(null, [{
+          update: { name: fs.docRoot + "/promoRedemptions/" + redemptionId(order.id, id), fields: mapFields(fields) },
+          updateMask: { fieldPaths: Object.keys(fields) },
+          currentDocument: { exists: true },
+        }]);
+      } catch (err) { /* best effort */ }
+    }
+  }
+}
+
+/** Orders placed since the promotion engine carry `promotions` (possibly empty). */
+function hasPromotionList(order) {
+  return !!order && Array.isArray(order.promotions);
+}
+
 /** Give a referral reward back to (+1) or take it from (-1) the customer. */
 async function bumpReward(fs, uid, delta) {
   if (!uid) return;
@@ -624,6 +684,7 @@ async function releaseOrder(env, order, reason) {
     referralRewardCounted: false,
     updatedAt: now,
   };
+  if (hasPromotionList(fresh.data)) fields.promotionCounted = false;
   try {
     await fs.commit(tx, [{
       update: { name: fs.docRoot + "/orders/" + order.id, fields: mapFields(fields) },
@@ -633,9 +694,14 @@ async function releaseOrder(env, order, reason) {
   } catch (e) {
     return; // someone else changed it (paid / cancelled) — leave it alone
   }
-  const cur = fresh.data;
+  const cur = Object.assign({}, fresh.data, { id: fresh.data.id || order.id });
+  // Gift lines are ordinary items with price 0, so their stock goes back too.
   await restoreStock(fs, cur);
-  if (cur.discountCounted && cur.discountCode) await bumpDiscount(fs, cur.discountCode, -1);
+  if (hasPromotionList(cur)) {
+    if (cur.promotionCounted) await adjustPromotions(fs, cur, -1);
+  } else if (cur.discountCounted && cur.discountCode) {
+    await bumpDiscount(fs, cur.discountCode, -1);
+  }
   if (cur.referralRewardApplied && cur.referralRewardCounted && cur.uid) await bumpReward(fs, cur.uid, +1);
   try { await fs.patch("orderStatus/" + cur.reference, { status: "cancelled", updatedAt: now }); } catch (e) { /* ignore */ }
 }
@@ -685,6 +751,8 @@ async function settleOrderPaid(env, order, paymentId) {
     discountCounted: true,
     updatedAt: now,
   };
+  const promoList = hasPromotionList(current);
+  if (promoList && current.promotions.length) fields.promotionCounted = true;
   if (revive) {
     fields.stockRestored = false;
     fields.stockReserved = true;
@@ -706,7 +774,12 @@ async function settleOrderPaid(env, order, paymentId) {
   }
 
   // Only the request that won the commit above gets here, so bookkeeping runs once.
-  if (current.discountCode && !current.discountCounted && (Number(current.discountAmount) || 0) > 0) {
+  if (promoList) {
+    // Released when the checkout expired: a late payment takes the use again.
+    if (current.promotions.length && !current.promotionCounted) {
+      await adjustPromotions(fs, Object.assign({}, current, { id: id }), +1);
+    }
+  } else if (current.discountCode && !current.discountCounted && (Number(current.discountAmount) || 0) > 0) {
     await bumpDiscount(fs, current.discountCode, +1);
   }
   if (current.referralRewardApplied && !current.referralRewardCounted && current.uid) {
@@ -900,6 +973,8 @@ function publicOrder(order) {
         size: i.size || "",
         price: i.price,
         qty: i.qty,
+        isGift: i.isGift === true || undefined,
+        discount: Number(i.discount) > 0 ? Number(i.discount) : undefined,
       };
     }),
   };
@@ -994,6 +1069,318 @@ async function handleConfirmPayment(request, env) {
   }
 }
 
+// ---------- Promotions (shared engine: shared/promotions/engine.ts) ----------
+// One discount per sale: automatic promotions apply by themselves, coupons when
+// their code is entered, and the most valuable eligible one wins. Old codes in
+// discounts/{CODE} are read through fromLegacyDiscount() (identical behaviour).
+
+/** Promo codes are uppercase; anything else would only ever miss. */
+function cleanCode(v) {
+  return String(v || "").trim().toUpperCase().slice(0, 40);
+}
+
+function saleSize(s) {
+  const sale = Number(s && s.salePrice);
+  return sale > 0 && sale < Number(s.price);
+}
+
+function saleProduct(p) {
+  const sale = p.salePrice;
+  return sale != null && Number(sale) > 0 && Number(sale) < Number(p.price);
+}
+
+/** The engine's view of one cart line, built from the product document (never from client prices). */
+function engineLine(p, productId, sizeKey, size, unitPrice, qty, isGift) {
+  return {
+    productId: productId,
+    name: String(p.name || ""),
+    sizeKey: sizeKey || null,
+    size: size ? (size.size || null) : (p.size || null),
+    unitPrice: unitPrice,
+    qty: qty,
+    gender: p.gender || null,
+    category: p.category || null,
+    tags: Array.isArray(p.tags) ? p.tags.map(String) : null,
+    onSale: size ? saleSize(size) : saleProduct(p),
+    isGift: isGift === true,
+  };
+}
+
+function storeConfig(settingsDoc) {
+  return Object.assign({
+    deliveryEnabled: true,
+    collectionEnabled: true,
+    deliveryFee: 60,
+    freeDeliveryThreshold: 500,
+  }, settingsDoc ? settingsDoc.data : {});
+}
+
+/** Delivery fee before promotions (free over the threshold, nothing for collection). */
+function baseDeliveryFee(cfg, method, subtotal) {
+  let fee = method === "collection" ? 0 : Number(cfg.deliveryFee || 0);
+  const threshold = cfg.freeDeliveryThreshold == null ? null : Number(cfg.freeDeliveryThreshold);
+  if (method === "delivery" && threshold != null && subtotal >= threshold) fee = 0;
+  return round2(Math.max(0, fee));
+}
+
+/**
+ * Cart lines for a quote / code check from { productId, sizeKey, qty } items.
+ * Throws httpError(400) with a shopper-facing message for a bad cart.
+ */
+async function readCart(fs, rawItems) {
+  const lines = [];
+  const products = {};
+  const docs = {};
+  for (const raw of rawItems) {
+    const productId = String((raw && raw.productId) || "").trim();
+    const qty = Math.floor(Number(raw && raw.qty));
+    if (!productId || productId.indexOf("/") >= 0 || !isFinite(qty) || qty < 1 || qty > 99) {
+      throw httpError(400, "One of the cart items is invalid.");
+    }
+    let doc = docs[productId];
+    if (doc === undefined) {
+      doc = await fs.get("products/" + productId);
+      docs[productId] = doc;
+    }
+    if (!doc) throw httpError(400, "One of the items in your cart is no longer available.");
+    const p = doc.data;
+    const opts = p.sizes && typeof p.sizes === "object" ? p.sizes : null;
+    let unit = effectivePrice(p);
+    let sizeKey = null;
+    let size = null;
+    if (opts) {
+      sizeKey = pickSizeKey(opts, raw.sizeKey);
+      size = opts[sizeKey];
+      if (!size || !(Number(size.price) > 0)) throw httpError(400, "One of the selected sizes is no longer available.");
+      unit = sizePrice(size);
+    }
+    lines.push(engineLine(p, productId, sizeKey, size, unit, qty, false));
+    products[productId] = { gender: p.gender || null, category: p.category || null };
+  }
+  return { lines: lines, products: products, docs: docs };
+}
+
+function promoFromDoc(id, data) {
+  const p = Object.assign({}, data, { id: String(id) });
+  if (p.code) p.code = cleanCode(p.code);
+  return p;
+}
+
+/**
+ * Every active promotion, plus the entered code: promoCodes/{CODE} → its
+ * promotion, else the old discounts/{CODE}. Pass `tx` to read inside the
+ * placement transaction (usage counts then can't race).
+ */
+async function loadPromotions(fs, code, tx) {
+  const rows = await fs.query("promotions", "state", "EQUAL", "active", 200, tx);
+  let list = rows.map(function (r) { return promoFromDoc(r.id, r); });
+  let legacyDoc = null;
+  if (code && !/[\/]/.test(code)) {
+    const ptr = await fs.get("promoCodes/" + encodeURIComponent(code), tx);
+    const pid = ptr && ptr.data && ptr.data.promotionId ? String(ptr.data.promotionId) : "";
+    const pd = pid && pid.indexOf("/") < 0 ? await fs.get("promotions/" + encodeURIComponent(pid), tx) : null;
+    if (pd) {
+      const p = promoFromDoc(pid, pd.data);
+      p.code = code;
+      list = list.filter(function (x) { return x.id !== pid && !(x.method === "coupon" && x.code === code); });
+      list.push(p);
+    } else if (!list.some(function (x) { return x.method === "coupon" && x.code === code; })) {
+      legacyDoc = await fs.get("discounts/" + encodeURIComponent(code), tx);
+      if (legacyDoc) list.push(fromLegacyDiscount(Object.assign({}, legacyDoc.data, { code: code })));
+    }
+  }
+  return { list: list, legacyDoc: legacyDoc };
+}
+
+/**
+ * What the engine needs to know about the customer: the signed-in uid and/or
+ * the checkout email → their orders → paid count, last paid order, and how
+ * often they used each promotion (non-cancelled orders; old orders count via
+ * their discountCode as legacy:CODE, exactly like the old once-per-customer
+ * check). Pass `tx` to read the history inside the placement transaction.
+ */
+async function customerFacts(fs, uid, email, tx) {
+  const mail = String(email || "").trim();
+  if (!uid && !mail) return null;
+  const seen = new Map();
+  const add = function (rows) { for (const r of rows || []) seen.set(r.id, r); };
+  if (uid) add(await fs.query("orders", "uid", "EQUAL", uid, 300, tx));
+  if (mail) {
+    add(await fs.query("orders", "customer.email", "EQUAL", mail, 300, tx));
+    if (mail.toLowerCase() !== mail) add(await fs.query("orders", "customer.email", "EQUAL", mail.toLowerCase(), 300, tx));
+  }
+  let paid = 0;
+  let last = 0;
+  const uses = {};
+  for (const o of seen.values()) {
+    if (isPaidLike(o.status)) {
+      paid++;
+      last = Math.max(last, Number(o.paidAt || o.createdAt || 0));
+    }
+    if (o.status === "cancelled") continue;
+    const ids = new Set();
+    for (const e of Array.isArray(o.promotions) ? o.promotions : []) if (e && e.id) ids.add(String(e.id));
+    if (o.discountCode) ids.add(legacyPromotionId(o.discountCode));
+    for (const id of ids) uses[id] = (uses[id] || 0) + 1;
+  }
+  return {
+    key: customerKey({ uid: uid || null, email: mail || null }),
+    paidOrderCount: paid,
+    lastPaidOrderAt: last || null,
+    promoUses: uses,
+  };
+}
+
+/**
+ * Units of each promotion gift still free to give away (stock minus what the
+ * cart already takes), keyed giftKey(productId, sizeKey), plus the product
+ * details needed to add the gift line. `docs` caches product documents.
+ */
+async function giftStockFor(fs, promotions, lines, tx, docs) {
+  const taken = new Map();
+  for (const l of lines) {
+    const k = l.productId + "|" + (l.sizeKey || "");
+    taken.set(k, (taken.get(k) || 0) + l.qty);
+  }
+  const stock = {};
+  const info = {};
+  for (const p of promotions) {
+    for (const g of Array.isArray(p.gifts) ? p.gifts : []) {
+      if (!g || !g.productId) continue;
+      const key = giftKey(g.productId, g.sizeKey);
+      if (key in stock) continue;
+      const pid = String(g.productId);
+      let doc = docs[pid];
+      if (doc === undefined) {
+        try { doc = pid.indexOf("/") < 0 ? await fs.get("products/" + pid, tx) : null; } catch (e) { doc = null; }
+        docs[pid] = doc;
+      }
+      const prod = doc && doc.data;
+      if (!prod) { stock[key] = 0; continue; }
+      const sizes = prod.sizes && typeof prod.sizes === "object" ? prod.sizes : null;
+      let sizeKey = null;
+      let size = null;
+      let have;
+      if (sizes) {
+        sizeKey = pickSizeKey(sizes, g.sizeKey);
+        size = sizes[sizeKey];
+        if (!size || size.inStock === false) { stock[key] = 0; continue; }
+        have = size.stockQty == null ? null : Number(size.stockQty);
+      } else {
+        if (prod.inStock === false) { stock[key] = 0; continue; }
+        have = prod.stockQty == null ? null : Number(prod.stockQty);
+      }
+      const used = taken.get(pid + "|" + (sizeKey || "")) || 0;
+      stock[key] = have == null ? null : Math.max(0, have - used);
+      info[key] = { doc: doc, product: prod, sizeKey: sizeKey, size: size };
+    }
+  }
+  return { stock: stock, info: info };
+}
+
+/** The signed-in customer from the request's Firebase ID token (never a typed-in email). */
+async function tokenCustomer(request, env) {
+  const auth = request.headers.get("Authorization") || "";
+  if (auth.indexOf("Bearer ") !== 0) return null;
+  const user = await verifyIdToken(env, auth.slice(7));
+  if (!user) return null;
+  const uid = user.localId || null;
+  const email = String(user.email || "");
+  return uid || email ? { uid: uid, email: email } : null;
+}
+
+/** Price a browser cart (quote / code check). Throws httpError(400) for a bad cart. */
+async function priceRequest(fs, request, env, rawItems, code, method) {
+  const cart = await readCart(fs, rawItems);
+  const cfg = storeConfig(await fs.get("settings/store"));
+  const subtotal = round2(cart.lines.reduce(function (s, l) { return s + l.unitPrice * l.qty; }, 0));
+  const fee = baseDeliveryFee(cfg, method, subtotal);
+  const who = await tokenCustomer(request, env);
+  const promos = await loadPromotions(fs, code);
+  const facts = who ? await customerFacts(fs, who.uid, who.email) : null;
+  const gifts = await giftStockFor(fs, promos.list, cart.lines, null, cart.docs);
+  const quote = priceCart(promos.list, cart.lines, {
+    channel: "online",
+    customer: facts,
+    deliveryFee: fee,
+    deliveryMethod: method,
+    giftStock: gifts.stock,
+  }, code ? [code] : []);
+  return { cart: cart, quote: quote, promos: promos, fee: fee };
+}
+
+function promoRequestBody(body) {
+  return {
+    code: cleanCode(body.code),
+    items: Array.isArray(body.items) ? body.items : [],
+    method: body.deliveryMethod === "collection" ? "collection" : "delivery",
+  };
+}
+
+/**
+ * POST /api/quote {items:[{productId,sizeKey,qty}], code?, deliveryMethod}
+ * (+ optional Bearer token). The checkout shows exactly these numbers; the
+ * order is priced again, the same way, when it is placed.
+ */
+async function handleQuote(request, env) {
+  if (!env.FIREBASE_SERVICE_ACCOUNT) {
+    return json({ error: "Prices can't be checked right now." }, 503);
+  }
+  if (!rateLimit("quote:" + clientIp(request), 60, 60000)) {
+    return json({ error: "Too many requests. Please wait a minute." }, 429);
+  }
+  let body;
+  try { body = await request.json(); } catch { return json({ error: "Bad request" }, 400); }
+  const req = promoRequestBody(body || {});
+  if (!req.items.length || req.items.length > 50) return json({ error: "Your cart is empty." }, 400);
+  try {
+    const fs = new Firestore(env);
+    const r = await priceRequest(fs, request, env, req.items, req.code, req.method);
+    const q = r.quote;
+    const a = q.applied;
+    const lines = r.cart.lines;
+    const promo = a ? r.promos.list.find(function (p) { return p.id === a.promotionId; }) : null;
+    const gifts = a ? a.gifts.map(function (g) {
+      return { productId: g.productId, sizeKey: g.sizeKey || "", name: g.name, qty: g.qty, value: Number(g.value) || 0 };
+    }) : [];
+    const rejected = req.code ? q.rejectedCodes.find(function (x) { return x.code === req.code; }) : null;
+    return json({
+      ok: true,
+      subtotal: q.subtotal,
+      deliveryFee: q.deliveryFee,
+      // Before any free-delivery promotion (to show it struck through).
+      deliveryFeeBefore: r.fee,
+      discount: q.discount,
+      total: q.total,
+      applied: a ? {
+        name: a.name,
+        description: (promo && promo.description) || null,
+        code: a.code,
+        method: a.method,
+        discount: a.discount,
+        deliveryWaived: a.deliveryWaived,
+        freeDelivery: !!(promo && promo.freeDelivery),
+        breakdown: a.breakdown,
+        gifts: gifts,
+      } : null,
+      lineSavings: a ? a.savings.map(function (s) {
+        return { productId: lines[s.line].productId, sizeKey: lines[s.line].sizeKey || "", amount: toRand(s.cents) };
+      }) : [],
+      gifts: gifts,
+      hints: q.hints,
+      codeError: rejected ? rejected.reason : undefined,
+    });
+  } catch (e) {
+    if (e && e.status === 400) return json({ error: e.message }, 400);
+    return json({ error: "Could not work out the prices. Please try again." }, 500);
+  }
+}
+
+/**
+ * POST /api/validate-promo — kept for storefront builds still open in browsers.
+ * Same response as before ({ ok, discount, amount, products } or { error }),
+ * now worked out by the engine (one discount per sale applies here too).
+ */
 async function handleValidatePromo(request, env) {
   if (!env.FIREBASE_SERVICE_ACCOUNT) {
     return json({ error: "Promo codes are temporarily unavailable." }, 503);
@@ -1007,73 +1394,38 @@ async function handleValidatePromo(request, env) {
   } catch {
     return json({ error: "Bad request" }, 400);
   }
-  const code = String(body.code || "").trim().toUpperCase().slice(0, 40);
-  if (!code) return json({ error: "Enter a code first." }, 400);
-  const rawItems = Array.isArray(body.items) ? body.items : [];
-  if (!rawItems.length || rawItems.length > 50) return json({ error: "Your cart is empty." }, 400);
+  const req = promoRequestBody(body || {});
+  if (!req.code) return json({ error: "Enter a code first." }, 400);
+  if (!req.items.length || req.items.length > 50) return json({ error: "Your cart is empty." }, 400);
 
   try {
     const fs = new Firestore(env);
-    const lines = [];
-    const productInfo = {};
-    for (const raw of rawItems) {
-      const productId = String(raw.productId || "").trim();
-      const qty = Math.floor(Number(raw.qty));
-      if (!productId || !isFinite(qty) || qty < 1 || qty > 99) {
-        return json({ error: "One of the cart items is invalid." }, 400);
-      }
-      const doc = await fs.get("products/" + productId);
-      if (!doc) return json({ error: "One of the items in your cart is no longer available." }, 400);
-      const p = doc.data;
-      const opts = p.sizes && typeof p.sizes === "object" ? p.sizes : null;
-      let unit = effectivePrice(p);
-      if (opts) {
-        const key = pickSizeKey(opts, raw.sizeKey);
-        const s = opts[key];
-        if (!s || !(Number(s.price) > 0)) {
-          return json({ error: "One of the selected sizes is no longer available." }, 400);
-        }
-        unit = sizePrice(s);
-      }
-      const sizeKey = opts ? pickSizeKey(opts, raw.sizeKey) : null;
-      lines.push({
-        unitPrice: unit, qty: qty, productId: productId, sizeKey: sizeKey,
-        size: sizeKey && opts[sizeKey] ? opts[sizeKey].size : (p.size || null),
-        gender: p.gender || null, category: p.category || null,
-      });
-      productInfo[productId] = { gender: p.gender || null, category: p.category || null };
-    }
-    const doc = await fs.get("discounts/" + code);
-    if (!doc) return json({ error: "That code is not valid." }, 400);
-    const discount = Object.assign({ code: code }, doc.data);
-    const err = discountError(discount, lines, "online");
-    if (err) return json({ error: err }, 400);
-    if (discount.oncePerCustomer === true || discount.firstOrderOnly === true) {
-      // Only the signed-in account is checked here (never an email typed into
-      // the request — that would let anyone probe someone else's order
-      // history). place-order re-checks with the uid AND the checkout email.
-      let uid = null;
-      let email = "";
-      const auth = request.headers.get("Authorization") || "";
-      if (auth.indexOf("Bearer ") === 0) {
-        const user = await verifyIdToken(env, auth.slice(7));
-        if (user) { uid = user.localId || null; email = String(user.email || ""); }
-      }
-      const custErr = await customerDiscountError(fs, discount, code, uid, email);
-      if (custErr) return json({ error: custErr }, 400);
-    }
+    const r = await priceRequest(fs, request, env, req.items, req.code, req.method);
+    const q = r.quote;
+    const mine = q.considered.find(function (x) { return x.code === req.code; });
+    const rejected = q.rejectedCodes.find(function (x) { return x.code === req.code; });
+    if (!mine || rejected) return json({ error: (rejected && rejected.reason) || "That code is not valid." }, 400);
+    const promo = r.promos.list.find(function (p) { return p.id === mine.promotionId; });
+    // Old codes: their public fields, as before. New promotions: a plain
+    // "R x off" the older checkout can display and re-check by itself.
+    const discount = r.promos.legacyDoc && promo && promo.legacy
+      ? publicDiscount(Object.assign({ code: req.code }, r.promos.legacyDoc.data))
+      : {
+        code: req.code, active: true, type: "fixed", value: mine.discount, mechanic: "order", scope: "online",
+        freeDelivery: !!(promo && promo.freeDelivery),
+      };
     return json({
       ok: true,
-      discount: publicDiscount(discount),
-      amount: computeDiscount(discount, lines),
+      discount: discount,
+      amount: mine.discount,
       // Lets the checkout re-check targeted codes (gender / category) locally.
-      products: productInfo,
+      products: r.cart.products,
     });
   } catch (e) {
+    if (e && e.status === 400) return json({ error: e.message }, 400);
     return json({ error: "Could not check that code. Please try again." }, 500);
   }
 }
-
 
 // ---------- Referrals ----------
 const REF_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -1447,8 +1799,9 @@ class Firestore {
     }
   }
 
+  /** Commit writes, inside `tx` when given (else a plain atomic batch). */
   async commit(tx, writes) {
-    await this.call(":commit", { method: "POST", body: { transaction: tx, writes: writes } });
+    await this.call(":commit", { method: "POST", body: tx ? { transaction: tx, writes: writes } : { writes: writes } });
   }
 
   async idToolkit(path, body) {
@@ -1507,7 +1860,9 @@ class Firestore {
         return await this.placeOrderTx(tx, input);
       } catch (e) {
         last = e;
-        const retry = e.status === 409 || e.code === "ABORTED" ||
+        // ABORTED / failed preconditions = another checkout changed stock or a
+        // promotion count first: start again with fresh reads (limits re-checked).
+        const retry = e.status === 409 || e.code === "ABORTED" || e.code === "FAILED_PRECONDITION" ||
           (e.status === 400 && /precondition|transaction/i.test(String(e.message || "")));
         if (!retry) throw e;
         await sleep(70 + attempt * 90);
@@ -1630,54 +1985,107 @@ class Firestore {
       } catch (e) { /* reward is best-effort, never blocks an order */ }
     }
 
-    const subtotal = round2(rows.reduce(function (sum, r) { return sum + r.unitPrice * r.line.qty; }, 0));
-    let fee = input.method === "collection" ? 0 : Number(cfg.deliveryFee || 0);
-    const threshold = cfg.freeDeliveryThreshold == null ? null : Number(cfg.freeDeliveryThreshold);
-    if (input.method === "delivery" && threshold != null && subtotal >= threshold) fee = 0;
-    fee = round2(Math.max(0, fee));
-
+    // ---- Promotions: the shared engine prices the cart (one discount per sale).
+    // Lines come from the product documents read above, never from the browser.
     const lines = rows.map(function (r) {
-      return {
-        unitPrice: r.unitPrice,
-        qty: r.line.qty,
-        productId: r.line.productId,
-        sizeKey: r.sizeKey || null,
-        size: r.size ? r.size.size : (r.product.size || null),
-        gender: r.product.gender || null,
-        category: r.product.category || null,
-      };
+      return engineLine(r.product, r.line.productId, r.sizeKey, r.size, r.unitPrice, r.line.qty, r.gift === true);
     });
-    let discountDoc = null;
-    let discount = null;
-    let discountAmount = 0;
-    let deliveryWaived = 0;
+    const itemsSubtotal = round2(rows.reduce(function (sum, r) { return sum + r.unitPrice * r.line.qty; }, 0));
+    const baseFee = baseDeliveryFee(cfg, input.method, itemsSubtotal);
+    // Promotion definitions are read WITHOUT locking them (otherwise every order
+    // would lock every active promotion and unrelated checkouts would collide).
+    // Only the promotion actually applied is re-read inside the transaction
+    // below, and its limit re-checked against that fresh count.
+    const promos = await loadPromotions(this, input.code);
+    const facts = await customerFacts(this, input.uid, input.email, tx);
+    const docCache = {};
+    for (const r of rows) docCache[r.line.productId] = r.doc;
+    const giftInfo = await giftStockFor(this, promos.list, lines, tx, docCache);
+    const quote = priceCart(promos.list, lines, {
+      channel: "online",
+      customer: facts,
+      deliveryFee: baseFee,
+      deliveryMethod: input.method,
+      giftStock: giftInfo.stock,
+    }, input.code ? [input.code] : []);
     if (input.code) {
-      discountDoc = await this.get("discounts/" + input.code, tx);
-      if (!discountDoc) throw httpError(400, "That promo code is not valid.");
-      discount = Object.assign({ code: input.code }, discountDoc.data);
-      const err = discountError(discount, lines, "online");
-      if (err) throw httpError(400, err);
-      // Once-per-customer / first-order-only: read the buyer's past orders
-      // inside this transaction, before anything is committed.
-      const custErr = await customerDiscountError(this, discount, input.code, input.uid, input.email, tx);
-      if (custErr) throw httpError(400, custErr);
-      discountAmount = computeDiscount(discount, lines);
-      if (discount.freeDelivery === true && input.method === "delivery" && fee > 0) {
-        deliveryWaived = fee;
-        fee = 0;
+      const mine = quote.considered.find(function (x) { return x.code === input.code; });
+      if (!mine) throw httpError(400, "That promo code is not valid.");
+      // A code that can't be used is refused. A valid code beaten by a better
+      // automatic offer is not an error: the shopper simply gets the better one.
+      if (!mine.ok) throw httpError(400, mine.reason || "That promo code can't be used.");
+    }
+    const applied = quote.applied;
+    // A promotion is used (and counted) only when it actually gives something.
+    const counted = !!applied && (applied.discountCents > 0 || applied.deliveryWaivedCents > 0 || applied.gifts.length > 0);
+    const isLegacy = counted && String(applied.promotionId).indexOf("legacy:") === 0;
+    if (counted && !isLegacy && !facts) throw httpError(400, "Please enter your email address.");
+
+    // Free gifts: real lines at price 0 whose stock is reserved like any item.
+    const savingByLine = new Map();
+    if (counted) {
+      for (const s of applied.savings) savingByLine.set(s.line, s.cents);
+      for (const g of applied.gifts) {
+        const gi = giftInfo.info[giftKey(g.productId, g.sizeKey)];
+        if (!gi) continue;
+        rows.push({
+          line: { productId: String(g.productId), sizeKey: gi.sizeKey || "", qty: g.qty },
+          product: gi.product,
+          doc: gi.doc,
+          sizeKey: gi.sizeKey,
+          size: gi.size,
+          unitPrice: 0,
+          gift: true,
+          promotionId: applied.promotionId,
+        });
       }
     }
-    const discountUsed = discountAmount > 0 || deliveryWaived > 0;
-    // Count the promo use now (in this transaction) rather than on payment, so a
-    // single-use code can't be spent on several checkouts opened at once.
-    // It is handed back if the checkout expires or Yoco can't be reached.
-    const discountWrite = discountUsed && discountDoc ? {
-      update: { name: discountDoc.name, fields: { usedCount: toFs(Number(discountDoc.data.usedCount || 0) + 1) } },
-      updateMask: { fieldPaths: ["usedCount"] },
-      currentDocument: { updateTime: discountDoc.updateTime },
-    } : null;
+    // Stock check again over everything that leaves the shelf (items + gifts).
+    const leaving = new Map();
+    for (const r of rows) {
+      const key = r.line.productId + "|" + (r.sizeKey || "");
+      const have = r.size ? r.size.stockQty : r.product.stockQty;
+      const w = leaving.get(key) || { qty: 0, stock: have == null ? null : Number(have) };
+      w.qty += r.line.qty;
+      leaving.set(key, w);
+    }
+    for (const w of leaving.values()) {
+      if (w.stock != null && w.qty > w.stock) throw httpError(400, "Sorry, the free gift is out of stock.");
+    }
 
-    const total = round2(Math.max(0, subtotal + fee - discountAmount));
+    const subtotal = quote.subtotal;
+    const fee = quote.deliveryFee;
+    const discountAmount = quote.discount;
+    const deliveryWaived = counted ? applied.deliveryWaived : 0;
+
+    // Count the promotion use now (in this transaction) rather than on payment,
+    // so a limited promotion can't be spent on several checkouts opened at once.
+    // It is handed back if the checkout expires or Yoco can't be reached.
+    let discountWrite = null;
+    let promoDoc = null;
+    let usageDoc = null;
+    if (counted && isLegacy && promos.legacyDoc) {
+      const fresh = await this.get("discounts/" + encodeURIComponent(input.code), tx);
+      if (!fresh) throw httpError(400, "That promo code is not valid.");
+      const max = fresh.data.maxUses;
+      if (max != null && (Number(fresh.data.usedCount) || 0) >= Number(max)) throw httpError(400, "This code has reached its usage limit.");
+      discountWrite = {
+        update: { name: fresh.name, fields: { usedCount: toFs(Number(fresh.data.usedCount || 0) + 1) } },
+        updateMask: { fieldPaths: ["usedCount"] },
+        currentDocument: { updateTime: fresh.updateTime },
+      };
+    } else if (counted && !isLegacy) {
+      promoDoc = await this.get("promotions/" + encodeURIComponent(applied.promotionId), tx);
+      if (!promoDoc) throw httpError(400, "That offer is no longer available.");
+      const lim = promoDoc.data.limits || {};
+      if (promoDoc.data.state !== "active") throw httpError(400, "That offer is no longer available.");
+      if (lim.totalUses != null && (Number(promoDoc.data.usedCount) || 0) >= Number(lim.totalUses)) {
+        throw httpError(400, "That offer has just reached its limit. Please review your cart and try again.");
+      }
+      usageDoc = await this.get("promoUsage/" + encodeURIComponent(usageId(applied.promotionId, facts.key)), tx);
+    }
+
+    const total = quote.total;
     if (!(total > 0)) throw httpError(400, "The order total must be greater than zero.");
     // Yoco refuses anything under R2.00 — catch it here with a useful message
     // instead of failing later at the payment step.
@@ -1704,11 +2112,22 @@ class Firestore {
       deliveryFee: fee,
       paymentMethod: "yoco",
       subtotal: subtotal,
-      discountCode: discountUsed ? input.code : undefined,
+      // Kept for every existing screen / email: the code (coupons only), the
+      // money off the items and the delivery fee the promotion waived.
+      discountCode: counted && applied.code ? applied.code : undefined,
       discountAmount: discountAmount > 0 ? discountAmount : undefined,
-      // Delivery fee the code waived (free-delivery codes).
       deliveryDiscount: deliveryWaived > 0 ? deliveryWaived : undefined,
-      items: rows.map(function (r) {
+      // The one promotion applied (empty when none). Old codes appear as legacy:CODE.
+      promotions: counted ? [{
+        id: applied.promotionId,
+        name: applied.name,
+        code: applied.code || null,
+        method: applied.method,
+        amount: applied.discount,
+        deliveryWaived: applied.deliveryWaived,
+      }] : [],
+      items: rows.map(function (r, i) {
+        const saved = savingByLine.get(i) || 0;
         return {
           productId: r.line.productId,
           sizeKey: r.sizeKey || undefined,
@@ -1717,6 +2136,9 @@ class Firestore {
           price: r.unitPrice,
           qty: r.line.qty,
           isGift: r.gift || undefined,
+          // This line's share of the discount, rand.
+          discount: saved > 0 ? toRand(saved) : undefined,
+          promotionId: r.promotionId || undefined,
         };
       }),
       total: total,
@@ -1730,9 +2152,12 @@ class Firestore {
       referralCounted: false,
       stockReserved: true,
       stockRestored: false,
-      // Promo use is counted now (see discountWrite) — the admin app checks this
-      // flag so it never counts the same order twice.
-      discountCounted: !!discountWrite,
+      // Promotion use is counted now (see discountWrite / promoWrites) — the
+      // admin app checks discountCounted so it never counts the same order twice.
+      discountCounted: counted,
+      promotionCounted: counted,
+      // Whose promoUsage count this order took (given back on release).
+      promotionKey: counted && facts ? facts.key : undefined,
       createdAt: now,
       updatedAt: now,
       serverCreatedAt: new Date(),
@@ -1799,6 +2224,52 @@ class Firestore {
       currentDocument: { exists: false },
     });
     if (discountWrite) writes.push(discountWrite);
+    if (promoDoc) {
+      const pid = applied.promotionId;
+      // totalUses: the engine refused it if already used up; this precondition
+      // stops two orders committing on the same count.
+      writes.push({
+        update: { name: promoDoc.name, fields: { usedCount: toFs(Number(promoDoc.data.usedCount || 0) + 1) } },
+        updateMask: { fieldPaths: ["usedCount"] },
+        currentDocument: { updateTime: promoDoc.updateTime },
+      });
+      // One redemption per order per promotion (fixed id: a retry can't double-count).
+      writes.push({
+        update: {
+          name: this.docRoot + "/promoRedemptions/" + redemptionId(orderId, pid),
+          fields: mapFields({
+            orderId: orderId,
+            reference: reference,
+            promotionId: pid,
+            name: applied.name,
+            code: applied.code || null,
+            method: applied.method,
+            channel: "online",
+            amount: applied.discount,
+            deliveryWaived: applied.deliveryWaived,
+            giftValue: toRand(applied.giftValueCents),
+            customerKey: facts.key,
+            uid: input.uid || null,
+            email: String(input.email || "").toLowerCase(),
+            released: false,
+            createdAt: now,
+          }),
+        },
+        currentDocument: { exists: false },
+      });
+      // perCustomer: the running count for this customer (created or bumped,
+      // guarded so two checkouts by the same customer can't both pass).
+      const usageName = this.docRoot + "/promoUsage/" + usageId(pid, facts.key);
+      const usageFields = { promotionId: pid, key: facts.key, count: (usageDoc ? Number(usageDoc.data.count || 0) : 0) + 1, updatedAt: now };
+      writes.push(usageDoc ? {
+        update: { name: usageName, fields: mapFields(usageFields) },
+        updateMask: { fieldPaths: Object.keys(usageFields) },
+        currentDocument: { updateTime: usageDoc.updateTime },
+      } : {
+        update: { name: usageName, fields: mapFields(usageFields) },
+        currentDocument: { exists: false },
+      });
+    }
     if (rewardWrite && giftApplied) writes.push(rewardWrite);
     await this.commit(tx, writes);
     return { order: order, settings: cfg };
@@ -1883,159 +2354,6 @@ function sizePrice(s) {
 function effectivePrice(p) {
   const sale = p.salePrice;
   return sale != null && Number(sale) > 0 && Number(sale) < Number(p.price) ? Number(sale) : Number(p.price) || 0;
-}
-
-// ---------- Discount engine ----------
-// Mirrors src/app/core/utils/discount.ts (storefront) and the admin app's
-// src/app/discount-util.ts (POS). Keep all three in exact agreement.
-// Lines: { unitPrice, qty, productId?, sizeKey?, size?, gender?, category? }.
-const DISCOUNT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-/** "5 Dec 2026" in South African time. */
-function fmtDay(ms) {
-  const d = new Date(Number(ms) + 2 * 3600 * 1000);
-  return d.getUTCDate() + " " + DISCOUNT_MONTHS[d.getUTCMonth()] + " " + d.getUTCFullYear();
-}
-
-function normText(s) { return String(s == null ? "" : s).trim().toLowerCase(); }
-
-function expandLines(lines) {
-  const units = [];
-  for (const line of lines) for (let i = 0; i < line.qty; i++) units.push(line.unitPrice);
-  return units;
-}
-
-function totalUnits(lines) {
-  return lines.reduce(function (n, line) { return n + line.qty; }, 0);
-}
-
-function linesSubtotal(lines) {
-  return lines.reduce(function (s, line) { return s + line.unitPrice * line.qty; }, 0);
-}
-
-function lineSizeKey(l) {
-  if (l.sizeKey) return String(l.sizeKey);
-  const m = /(\d+)\s*ml/i.exec(String(l.size || ""));
-  return m && ["30", "50", "100"].indexOf(m[1]) >= 0 ? "size" + m[1] : "";
-}
-
-function hasTargeting(d) {
-  return !!((Array.isArray(d.productIds) && d.productIds.length) || normText(d.gender) || normText(d.category) ||
-    (Array.isArray(d.sizeKeys) && d.sizeKeys.length));
-}
-
-function lineMatches(d, l) {
-  if (Array.isArray(d.productIds) && d.productIds.length && d.productIds.indexOf(String(l.productId || "")) < 0) return false;
-  if (normText(d.gender) && normText(l.gender) !== normText(d.gender)) return false;
-  if (normText(d.category) && normText(l.category) !== normText(d.category)) return false;
-  if (Array.isArray(d.sizeKeys) && d.sizeKeys.length && d.sizeKeys.indexOf(lineSizeKey(l)) < 0) return false;
-  return true;
-}
-
-function matchingLines(d, lines) {
-  return hasTargeting(d) ? lines.filter(function (l) { return lineMatches(d, l); }) : lines;
-}
-
-function freePercent(d) {
-  const p = Number(d.bundleFreePercent);
-  return p > 0 && p < 100 ? p : 100;
-}
-
-function computeDiscount(d, lines) {
-  const matching = matchingLines(d, lines);
-  const base = linesSubtotal(matching);
-  const mech = d.mechanic || "order";
-  const value = Number(d.value || 0);
-  let amt = 0;
-
-  if (mech === "order") {
-    amt = d.type === "percent" ? (base * value) / 100 : value;
-  } else if (mech === "item") {
-    for (const price of expandLines(matching)) {
-      amt += d.type === "percent" ? (price * value) / 100 : Math.min(value, price);
-    }
-  } else if (mech === "bundle") {
-    const n = Math.max(1, Number(d.bundleQty) || 1);
-    const units = expandLines(matching).sort(function (a, b) { return b - a; });
-    const groups = Math.floor(units.length / n);
-    if (groups > 0) {
-      const participating = units.slice(0, groups * n);
-      const partSum = participating.reduce(function (s, price) { return s + price; }, 0);
-      const reward = d.bundleReward || "percent";
-      if (reward === "percent") amt = (partSum * Number(d.bundleValue || 0)) / 100;
-      else if (reward === "fixed") amt = groups * Number(d.bundleValue || 0);
-      else if (reward === "price") amt = Math.max(0, partSum - groups * Number(d.bundleValue || 0));
-      else if (reward === "free") {
-        const k = Math.max(1, Number(d.bundleFree) || 1);
-        const pct = freePercent(d);
-        for (let g = 0; g < groups; g++) {
-          const group = participating.slice(g * n, g * n + n);
-          for (let i = 0; i < k && i < group.length; i++) amt += (group[group.length - 1 - i] * pct) / 100;
-        }
-      }
-    }
-  }
-  amt = round2(amt);
-  if (d.maxDiscount != null && Number(d.maxDiscount) > 0) amt = Math.min(amt, Number(d.maxDiscount));
-  return Math.min(round2(amt), base);
-}
-
-function discountError(d, lines, channel, now) {
-  now = now || Date.now();
-  const subtotal = linesSubtotal(lines);
-  if (d.active !== true) return "This code is not active.";
-  const scope = d.scope || "both";
-  if (scope !== "both" && scope !== channel) {
-    return channel === "pos" ? "This code can't be used at the till." : "This code isn't valid online.";
-  }
-  if (d.startsAt && now < Number(d.startsAt)) return "This code is only valid from " + fmtDay(d.startsAt) + ".";
-  if (d.expiresAt && now > Number(d.expiresAt)) return "This code has expired.";
-  if (d.maxUses != null && (Number(d.usedCount) || 0) >= Number(d.maxUses)) return "This code has reached its usage limit.";
-  if (d.minSpend && subtotal < Number(d.minSpend)) return "Spend at least R" + d.minSpend + " to use this code.";
-  const targeted = hasTargeting(d);
-  const units = totalUnits(matchingLines(d, lines));
-  if (targeted && units === 0) return "This code isn't valid for the items in your cart.";
-  const what = targeted ? "qualifying items" : "items";
-  if (d.minQty && units < Number(d.minQty)) return "Add at least " + d.minQty + " " + what + " to use this code.";
-  if ((d.mechanic || "order") === "bundle") {
-    const n = Math.max(1, Number(d.bundleQty) || 1);
-    if (units < n) return "Add at least " + n + " " + what + " to use this code.";
-  } else if (computeDiscount(d, lines) <= 0) {
-    if (d.freeDelivery !== true) return "This code gives no discount on your cart.";
-    if (channel === "pos") return "This code only gives free delivery on online orders.";
-  }
-  return null;
-}
-
-/**
- * Per-customer rules (online only): oncePerCustomer and firstOrderOnly.
- * The customer is the signed-in uid and/or the checkout email. Pass `tx` to
- * read the order history inside the placement transaction.
- */
-async function customerDiscountError(fs, d, code, uid, email, tx) {
-  if (d.oncePerCustomer !== true && d.firstOrderOnly !== true) return null;
-  const mail = String(email || "").trim();
-  if (!uid && !mail) {
-    return d.oncePerCustomer === true
-      ? "Please sign in to use this code — it's limited to one use per customer."
-      : "Please sign in to use this code — it's for first orders only.";
-  }
-  const seen = new Map();
-  const add = function (rows) { for (const r of rows || []) seen.set(r.id, r); };
-  if (uid) add(await fs.query("orders", "uid", "EQUAL", uid, 300, tx));
-  if (mail) {
-    add(await fs.query("orders", "customer.email", "EQUAL", mail, 300, tx));
-    if (mail.toLowerCase() !== mail) add(await fs.query("orders", "customer.email", "EQUAL", mail.toLowerCase(), 300, tx));
-  }
-  const orders = Array.from(seen.values());
-  const upper = String(code || "").toUpperCase();
-  if (d.oncePerCustomer === true && orders.some(function (o) {
-    return String(o.discountCode || "").toUpperCase() === upper && o.status !== "cancelled";
-  })) return "You've already used this code.";
-  if (d.firstOrderOnly === true && orders.some(function (o) { return isPaidLike(o.status); })) {
-    return "This code is only for your first order.";
-  }
-  return null;
 }
 
 function cleanAddress(a) {
@@ -2199,7 +2517,7 @@ function itemsTableHtml(order) {
   const line = (k, v) => `<tr><td style="padding:4px 0;color:#7d766c;font-size:13px">${k}</td><td style="padding:4px 0;text-align:right;font-size:13px">${v}</td></tr>`;
   return `<table style="width:100%;border-collapse:collapse;margin:14px 0">${rows}
     ${order.subtotal != null ? line('Subtotal', money(order.subtotal)) : ''}
-    ${order.discountAmount ? line('Discount' + (order.discountCode ? ' (' + esc(order.discountCode) + ')' : ''), '−' + money(order.discountAmount)) : ''}
+    ${order.discountAmount ? line('Discount' + (discountLabel(order) ? ' (' + esc(discountLabel(order)) + ')' : ''), '−' + money(order.discountAmount)) : ''}
     ${line(order.deliveryMethod === 'collection' ? 'Collection' : 'Delivery', (Number(order.deliveryFee) || 0) === 0 ? 'Free' : money(order.deliveryFee))}
     <tr><td style="padding:12px 0;font-weight:800">Total paid</td><td style="padding:12px 0;text-align:right;font-weight:800">${money(order.total)}</td></tr></table>`;
 }
@@ -2236,6 +2554,12 @@ function adminOrderHtml(order, headline) {
 }
 
 // ---------- helpers ----------
+/** Code, else the promotion name (automatic offers have no code). */
+function discountLabel(order) {
+  if (order.discountCode) return String(order.discountCode);
+  const p = Array.isArray(order.promotions) && order.promotions[0];
+  return p && p.name ? String(p.name) : '';
+}
 /** Only what the checkout needs to show and re-check a code — no usage counts or limits. */
 function publicDiscount(d) {
   const out = {};

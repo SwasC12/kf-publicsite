@@ -49,17 +49,17 @@
         <section class="order-summary standalone" aria-labelledby="ordered-title">
           <h2 class="summary-title" id="ordered-title">What you ordered</h2>
           <ul class="summary-items">
-            @for (i of o.items; track i.productId + '|' + (i.size || '')) {
+            @for (i of o.items; track $index) {
               <li class="summary-item no-thumb">
-                <span class="summary-name">{{ i.qty }} × {{ i.name }}@if (i.size) { <small>{{ i.size }}</small> }</span>
-                <span class="summary-amt">{{ price(i.price * i.qty) }}</span>
+                <span class="summary-name">{{ i.qty }} × {{ i.name }}@if (i.size) { <small>{{ i.size }}</small> }@if (i.isGift) { <small>Free gift</small> }</span>
+                <span class="summary-amt">{{ i.isGift ? 'Free' : price(i.price * i.qty) }}</span>
               </li>
             }
           </ul>
           <dl class="totals">
             @if (o.subtotal != null) { <div><dt>Subtotal</dt><dd>{{ price(o.subtotal) }}</dd></div> }
             <div><dt>{{ o.deliveryMethod === 'collection' ? 'Collection' : 'Delivery' }}</dt><dd>{{ (o.deliveryFee || 0) === 0 ? 'Free' : price(o.deliveryFee!) }}</dd></div>
-            @if (o.discountAmount) { <div class="saving"><dt>Discount ({{ o.discountCode }})</dt><dd>−{{ price(o.discountAmount) }}</dd></div> }
+            @if (o.discountAmount) { <div class="saving"><dt>Discount ({{ o.discountCode || o.promotions?.[0]?.name }})</dt><dd>−{{ price(o.discountAmount) }}</dd></div> }
             <div class="grand"><dt>Total</dt><dd>{{ price(o.total) }}</dd></div>
           </dl>
         </section>
