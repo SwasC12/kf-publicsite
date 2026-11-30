@@ -95,9 +95,6 @@
         @for (g of genders(); track g) {
           <button type="button" class="chip" [class.active]="gender() === g" [attr.aria-pressed]="gender() === g" (click)="gender.set(gender() === g ? 'all' : g)">{{ g }}</button>
         }
-        @for (c of categories(); track c) {
-          <button type="button" class="chip" [class.active]="category() === c" [attr.aria-pressed]="category() === c" (click)="category.set(category() === c ? 'all' : c)">{{ c }}</button>
-        }
       </div>
 
       @if (svc.loading()) {

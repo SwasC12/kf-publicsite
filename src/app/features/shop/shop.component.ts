@@ -53,17 +53,8 @@ export class ShopComponent implements OnDestroy {
     this.banners().every((b) => !!b.imageUrl && !b.title && !b.subtitle && !b.ctaText),
   );
 
-  readonly categories = computed(() => {
-    const set = new Set<string>();
-    for (const p of this.svc.products()) if (p.category) set.add(p.category);
-    return [...set].sort();
-  });
-
-  readonly genders = computed(() => {
-    const set = new Set<string>();
-    for (const p of this.svc.products()) if (p.gender) set.add(p.gender);
-    return [...set].sort();
-  });
+  /** The shop sells men's and women's fragrances only. */
+  readonly genders = computed(() => ['Men', 'Women'].filter((g) => this.svc.products().some((p) => p.gender === g)));
 
   readonly featured = computed(() => this.svc.products().filter((p) => p.featured));
 
@@ -73,7 +64,7 @@ export class ShopComponent implements OnDestroy {
     const gen = this.gender();
     const list = this.svc.products()
       .filter((p) => (cat === 'all' ? true : p.category === cat))
-      .filter((p) => (gen === 'all' ? true : p.gender === gen || p.gender === 'Unisex'))
+      .filter((p) => (gen === 'all' ? true : p.gender === gen))
       .filter((p) => (this.inStockOnly() ? p.inStock && (p.stockQty == null || p.stockQty > 0) : true))
       .filter((p) => (q
         ? p.name.toLowerCase().includes(q) || (p.inspiredBy ?? '').toLowerCase().includes(q)

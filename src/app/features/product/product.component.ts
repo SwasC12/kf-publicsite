@@ -60,7 +60,7 @@ export class ProductComponent {
     const p = this.product();
     if (!p) return [];
     const all = this.svc.products().filter((x) => x.id !== p.id && x.active !== false);
-    const sameGender = all.filter((x) => x.gender === p.gender || x.gender === 'Unisex' || p.gender === 'Unisex');
+    const sameGender = all.filter((x) => x.gender === p.gender);
     const pool = sameGender.length >= 4 ? sameGender : all;
     return pool.slice(0, 4);
   });
