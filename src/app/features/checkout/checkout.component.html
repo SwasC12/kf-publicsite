@@ -211,7 +211,7 @@
             @for (i of cart.items(); track i.productId + '|' + (i.sizeKey || '')) {
               <li class="summary-item">
                 <span class="summary-thumb">
-                  @if (i.imageUrl) { <img [src]="i.imageUrl" alt="" loading="lazy" /> }
+                  @if (i.imageUrl) { <img [src]="thumb(i.imageUrl)" alt="" loading="lazy" decoding="async" /> }
                   <span class="summary-qty" aria-hidden="true">{{ i.qty }}</span>
                 </span>
                 <span class="summary-name">{{ i.name }}@if (i.size) { <small>{{ i.size }}</small> }<span class="sr-only">, quantity {{ i.qty }}</span></span>

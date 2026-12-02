@@ -15,7 +15,7 @@
               <app-icon name="heart" [size]="18" [filled]="true" />
             </button>
             <a class="thumb" [routerLink]="['/product', p.id]" tabindex="-1" aria-hidden="true">
-              <img [src]="img(p)" alt="" loading="lazy" decoding="async" (error)="imgErr($event)" />
+              <img [src]="img(p)" [attr.srcset]="srcset(img(p)) || null" [attr.sizes]="cardSizes" alt="" width="400" height="500" loading="lazy" decoding="async" (error)="imgErr($event)" />
               <span class="badges">
                 @if (!anyAvailable(p)) { <span class="badge-tag dark">Sold out</span> }
                 @else if (anySale(p)) { <span class="badge-tag gold">Sale</span> }

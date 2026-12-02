@@ -1,10 +1,12 @@
 // Kauā Fragrances service worker — enables install + basic offline.
 // Only same-origin GETs are handled; Firebase/Google/font requests pass through
 // untouched so realtime data and auth are never cached.
-const CACHE = 'kaua-v2';
+const CACHE = 'kaua-v3';
+// Content-hashed build files never change under the same name.
+const HASHED = /-[A-Z0-9]{8}\.(?:js|mjs|css|woff2?|png|jpe?g|webp|svg)$/;
 const CORE = [
   '/', '/index.html', '/manifest.webmanifest',
-  '/logo-mark.png',
+  '/logo-mark-208.png',
   '/icon-192.png', '/icon-512.png',
   '/placeholder-men.jpg', '/placeholder-women.jpg',
 ];
@@ -38,7 +40,22 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static assets: serve from cache, refresh in the background.
+  // Hashed bundles: cache-first, no background re-download on every visit.
+  if (HASHED.test(url.pathname)) {
+    event.respondWith(
+      caches.match(req).then((cached) => cached || fetch(req).then((res) => {
+        const type = (res && res.headers.get('Content-Type')) || '';
+        if (res && res.status === 200 && type.indexOf('text/html') === -1) {
+          const copy = res.clone();
+          caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
+        }
+        return res;
+      })),
+    );
+    return;
+  }
+
+  // Other static assets: serve from cache, refresh in the background.
   event.respondWith(
     caches.match(req).then((cached) => {
       const network = fetch(req).then((res) => {

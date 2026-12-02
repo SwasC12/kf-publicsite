@@ -10,7 +10,7 @@ export class EmailService {
   async welcome(to: string, name: string): Promise<void> {
     if (!to) return;
     try {
-      const user = getAuthInstance().currentUser;
+      const user = (await getAuthInstance()).currentUser;
       if (!user) return;
       const token = await user.getIdToken();
       await fetch('/api/send-email', {

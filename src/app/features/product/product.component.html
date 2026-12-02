@@ -5,7 +5,10 @@
       <div class="product-detail reveal">
         <div class="pd-gallery">
           <div class="pd-image">
-            @if (mainImage(p)) { <img [src]="mainImage(p)" [alt]="p.name" decoding="async" (error)="imgErr($event)" /> }
+            @if (mainImage(p); as main) {
+              <img [src]="main" [attr.srcset]="mainSrcset(main) || null" sizes="(min-width: 900px) 50vw, 100vw"
+                   [alt]="p.name" width="600" height="600" fetchpriority="high" decoding="async" (error)="imgErr($event)" />
+            }
             @else { <span class="thumb-fallback"><app-icon name="droplet" [size]="72" /></span> }
             <span class="badges">
               @if (selectedSize() && !available(selectedSize()!)) { <span class="badge-tag dark">Sold out</span> }
@@ -17,7 +20,7 @@
               @for (img of images(p); track img; let i = $index) {
                 <button type="button" class="pd-thumb" [class.on]="i === activeImg()" (click)="activeImg.set(i)"
                         [attr.aria-label]="'Show image ' + (i + 1)" [attr.aria-pressed]="i === activeImg()">
-                  <img [src]="img" alt="" loading="lazy" (error)="imgErr($event)" />
+                  <img [src]="thumb(img)" alt="" loading="lazy" decoding="async" (error)="imgErr($event)" />
                 </button>
               }
             </div>
@@ -193,7 +196,8 @@
             @for (r of related(); track r.id) {
               <article class="card" [class.sold-out]="!r.inStock">
                 <a class="thumb" [routerLink]="['/product', r.id]" tabindex="-1" aria-hidden="true">
-                  <img [src]="img(r)" alt="" loading="lazy" decoding="async" (error)="imgErr($event)" />
+                  <img [src]="img(r)" [attr.srcset]="cardSrcset(img(r)) || null" [attr.sizes]="cardSizes" alt=""
+                       width="400" height="500" loading="lazy" decoding="async" (error)="imgErr($event)" />
                   <span class="badges">@if (!r.inStock) { <span class="badge-tag dark">Sold out</span> }</span>
                 </a>
                 <div class="card-body">

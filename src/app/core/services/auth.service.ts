@@ -1,14 +1,16 @@
-import { Injectable, computed, signal } from '@angular/core';
-import {
-  createUserWithEmailAndPassword,
-  signInWithEmailAndPassword,
-  signOut,
-  onAuthStateChanged,
-  sendEmailVerification,
-  updateProfile,
-  User,
-} from 'firebase/auth';
-import { getAuthInstance } from '@core/firebase/firebase';
+import { Injectable, computed, inject, signal } from '@angular/core';
+// Firebase Auth is code-split: it is only loaded after the catalogue (or when a
+// page needs it), keeping ~80 KB out of the start-up bundle.
+import type { User } from 'firebase/auth';
+const fbAuth = () => import('firebase/auth');
+import { NavigationStart, Router } from '@angular/router';
+import { firstDataLoaded, getAuthInstance } from '@core/firebase/firebase';
+
+/** Pages that only read the public catalogue (Auth can start a little later). */
+function isBrowsePath(url: string): boolean {
+  const p = url.split(/[?#]/)[0];
+  return p === '/' || p === '' || p.startsWith('/product/') || /^\/(about|shipping|faq|contact|terms|privacy|saved)$/.test(p);
+}
 
 @Injectable({ providedIn: 'root' })
 export class AuthService {
@@ -19,22 +21,56 @@ export class AuthService {
 
   readonly isLoggedIn = computed(() => !!this.user());
 
+  private started = false;
+
   constructor() {
-    onAuthStateChanged(getAuthInstance(), (u) => {
-      this.user.set(u);
+    // Starting Auth in the same tick as Firestore makes Firestore wait for the
+    // session restore (accounts:lookup / token refresh) before loading the
+    // catalogue. On the shop/product pages, start Auth once the first catalogue
+    // data is in (or after 2.5 s); on account/cart/checkout pages, or as soon as
+    // the shopper navigates to one, start it right away.
+    const path = typeof location !== 'undefined' ? location.pathname : '/';
+    if (!isBrowsePath(path)) {
+      this.start();
+    } else {
+      void Promise.race([firstDataLoaded, new Promise((r) => setTimeout(r, 2500))]).then(() => this.start());
+      const sub = inject(Router).events.subscribe((e) => {
+        if (this.started) { sub.unsubscribe(); return; }
+        if (e instanceof NavigationStart && !isBrowsePath(e.url)) { this.start(); sub.unsubscribe(); }
+      });
+    }
+  }
+
+  /** Subscribe to Firebase Auth (idempotent). */
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    void Promise.all([fbAuth(), getAuthInstance()]).then(([m, auth]) => {
+      m.onAuthStateChanged(auth, (u) => {
+        this.user.set(u);
+        this.ready.set(true);
+      });
+    }).catch(() => {
+      this.started = false; // e.g. offline chunk load — allow a later retry
       this.ready.set(true);
     });
   }
 
   async signUp(name: string, email: string, password: string): Promise<boolean> {
+    this.start();
     return this.run(async () => {
-      const cred = await createUserWithEmailAndPassword(getAuthInstance(), email.trim(), password);
-      if (name.trim()) await updateProfile(cred.user, { displayName: name.trim() });
+      const [m, auth] = await Promise.all([fbAuth(), getAuthInstance()]);
+      const cred = await m.createUserWithEmailAndPassword(auth, email.trim(), password);
+      if (name.trim()) await m.updateProfile(cred.user, { displayName: name.trim() });
     });
   }
 
   async signIn(email: string, password: string): Promise<boolean> {
-    return this.run(() => signInWithEmailAndPassword(getAuthInstance(), email.trim(), password).then(() => {}));
+    this.start();
+    return this.run(async () => {
+      const [m, auth] = await Promise.all([fbAuth(), getAuthInstance()]);
+      await m.signInWithEmailAndPassword(auth, email.trim(), password);
+    });
   }
 
   /** Send (or resend) the Firebase verification email for the signed-in user. */
@@ -44,7 +80,7 @@ export class AuthService {
     this.busy.set(true);
     this.error.set(null);
     try {
-      await sendEmailVerification(u);
+      await (await fbAuth()).sendEmailVerification(u);
       return true;
     } catch {
       this.error.set('Could not send the verification email. Please try again shortly.');
@@ -56,13 +92,14 @@ export class AuthService {
 
   /** Re-read the user record (e.g. after clicking the verification link). */
   async reloadUser(): Promise<void> {
-    const current = getAuthInstance().currentUser;
+    const auth = await getAuthInstance();
+    const current = auth.currentUser;
     if (!current) return;
     try {
       await current.reload();
       // Bounce the signal so anything watching it re-runs.
       this.user.set(null);
-      this.user.set(getAuthInstance().currentUser);
+      this.user.set(auth.currentUser);
     } catch {
       /* ignore */
     }
@@ -91,7 +128,8 @@ export class AuthService {
   }
 
   async signOut(): Promise<void> {
-    await signOut(getAuthInstance());
+    const [m, auth] = await Promise.all([fbAuth(), getAuthInstance()]);
+    await m.signOut(auth);
   }
 
   private async run(fn: () => Promise<void>): Promise<boolean> {

@@ -1,16 +1,15 @@
 import { Injectable, signal } from '@angular/core';
 import {
-  collection, addDoc, onSnapshot, query, where, Unsubscribe,
-} from 'firebase/firestore';
+  collection, addDoc, getDocs, query, where,
+} from 'firebase/firestore/lite';
 import { getDb } from '@core/firebase/firebase';
 import { Review } from '@core/models';
 
-/** Loads and posts product reviews. One live listener at a time (per product page). */
+/** Loads and posts product reviews (one-time read per product page). */
 @Injectable({ providedIn: 'root' })
 export class ReviewsService {
   readonly reviews = signal<Review[]>([]);
   readonly loading = signal(false);
-  private unsub?: Unsubscribe;
   private current?: string;
 
   watch(productId: string): void {
@@ -18,28 +17,31 @@ export class ReviewsService {
     this.stop();
     this.current = productId;
     this.loading.set(true);
-    try {
-      // Query by product only (no composite index needed), then show approved ones.
-      this.unsub = onSnapshot(
-        query(
-          collection(getDb(), 'reviews'),
-          where('productId', '==', productId),
-          where('approved', '==', true),
-        ),
-        (snap) => {
-          const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Review, 'id'>) }));
-          list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-          this.reviews.set(list);
-          this.loading.set(false);
-        },
-        () => { this.reviews.set([]); this.loading.set(false); },
-      );
-    } catch { this.reviews.set([]); this.loading.set(false); }
+    // Approved reviews only change when the admin moderates, so a one-time read
+    // per visit to the product page is enough (no realtime listener).
+    getDocs(
+      query(
+        collection(getDb(), 'reviews'),
+        where('productId', '==', productId),
+        where('approved', '==', true),
+      ),
+    ).then(
+      (snap) => {
+        if (this.current !== productId) return; // navigated to another product meanwhile
+        const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Review, 'id'>) }));
+        list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        this.reviews.set(list);
+        this.loading.set(false);
+      },
+      () => {
+        if (this.current !== productId) return;
+        this.reviews.set([]);
+        this.loading.set(false);
+      },
+    );
   }
 
   stop(): void {
-    this.unsub?.();
-    this.unsub = undefined;
     this.current = undefined;
     this.reviews.set([]);
   }

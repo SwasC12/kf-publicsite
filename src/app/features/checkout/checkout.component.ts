@@ -8,7 +8,7 @@ import { CustomerService } from '@core/services/customer.service';
 import { SettingsService } from '@core/services/settings.service';
 import { QuoteService } from '@core/services/quote.service';
 import { Address, DeliveryMethod, emptyAddress } from '@core/models';
-import { SA_PROVINCES, formatPrice, isValidEmail, isValidPhone } from '@core/utils';
+import { SA_PROVINCES, formatPrice, isValidEmail, isValidPhone, thumbImage } from '@core/utils';
 import { IconComponent } from '@shared/components/icon/icon.component';
 
 type Field = 'name' | 'email' | 'phone' | 'line1' | 'city' | 'terms';
@@ -75,6 +75,7 @@ export class CheckoutComponent {
   }
 
   price = formatPrice;
+  thumb = thumbImage;
 
   constructor() {
     // One quote per change of cart, code, delivery method or signed-in account (debounced).

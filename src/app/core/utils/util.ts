@@ -52,7 +52,7 @@ export function defaultSizeKey(p: Product): ProductSizeKey | undefined {
 }
 
 export function sizeImage(p: Product, s: ProductSize): string {
-  return optimizedImage(s.imageUrl || p.imageUrl, 900) || placeholderFor(p.gender, s.size);
+  return optimizedImage(s.imageUrl || p.imageUrl || placeholderFor(p.gender, s.size), 900);
 }
 
 export function sizeAvailable(s: ProductSize): boolean {
@@ -76,18 +76,37 @@ export function isValidEmail(v: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
 }
 
+/** The delivery transform this app adds (recognised so it can be re-sized). */
+const OWN_TRANSFORM = /^f_auto,q_auto(,c_limit)?,w_\d+$/;
+
 /**
  * Adds sensible delivery transforms to Cloudinary URLs (auto format, auto
- * quality, capped width). Only touches URLs that still have a version segment,
- * so already-transformed URLs are left alone.
+ * quality, capped width, never upscaled). Only touches untouched originals
+ * (version segment right after /image/upload/) or URLs carrying our own
+ * transform; custom transforms and other hosts (e.g. Rumi) are left alone.
  */
 export function optimizedImage(url: string | undefined, width = 1200): string {
   if (!url || !url.includes('res.cloudinary.com') || !url.includes('/image/upload/')) return url || '';
   const parts = url.split('/image/upload/');
   if (parts.length !== 2) return url;
-  const first = parts[1].split('/')[0];
-  if (!/^v\d+$/.test(first)) return url;
-  return parts[0] + '/image/upload/f_auto,q_auto,w_' + width + '/' + parts[1];
+  let rest = parts[1];
+  const first = rest.split('/')[0];
+  if (OWN_TRANSFORM.test(first)) rest = rest.slice(first.length + 1);
+  if (!/^v\d+$/.test(rest.split('/')[0])) return url;
+  return parts[0] + '/image/upload/f_auto,q_auto,c_limit,w_' + width + '/' + rest;
+}
+
+/** `srcset` for a Cloudinary image at several widths; '' for other hosts (browser then uses src). */
+export function imageSrcset(url: string | undefined, widths: number[]): string {
+  if (!url || !widths.length) return '';
+  const urls = widths.map((w) => optimizedImage(url, w));
+  if (urls[0] === url) return ''; // not a transformable Cloudinary URL
+  return urls.map((u, i) => `${u} ${widths[i]}w`).join(', ');
+}
+
+/** Small thumbnail (cart lines, gallery strip). */
+export function thumbImage(url: string | undefined, width = 200): string {
+  return optimizedImage(url, width);
 }
 
 // Optional custom placeholders (data URLs) configured in the admin Image Manager.
@@ -140,5 +159,9 @@ export function isCustomImage(url?: string): boolean {
 /** The image to show for a product: its own, else the branded gender placeholder. */
 export function productImage(p: { imageUrl?: string; gender?: string }): string {
   const url = isCustomImage(p.imageUrl) ? p.imageUrl! : placeholderFor(p.gender);
-  return optimizedImage(url, 900);
+  return optimizedImage(url, 600);
 }
+
+/** Card image widths + sizes (2 cols mobile, 3 tablet, 4 desktop; max content ~1200px). */
+export const CARD_WIDTHS = [300, 450, 600, 900];
+export const CARD_SIZES = '(min-width: 1100px) 290px, (min-width: 768px) 33vw, 50vw';

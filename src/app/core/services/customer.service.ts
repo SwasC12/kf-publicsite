@@ -1,5 +1,5 @@
 import { Injectable, effect, inject, signal } from '@angular/core';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc } from 'firebase/firestore/lite';
 import { getDb } from '@core/firebase/firebase';
 import { AuthService } from '@core/services/auth.service';
 import { Address, CustomerProfile, Order, emptyAddress } from '@core/models';

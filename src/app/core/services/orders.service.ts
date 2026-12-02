@@ -32,7 +32,7 @@ export class OrdersService {
     this.error.set(null);
 
     try {
-      const user = getAuthInstance().currentUser;
+      const user = (await getAuthInstance()).currentUser;
       const token = user ? await user.getIdToken() : '';
       const res = await fetch('/api/place-order', {
         method: 'POST',

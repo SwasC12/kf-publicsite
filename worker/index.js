@@ -70,7 +70,7 @@ export default {
     if (url.pathname === "/sitemap.xml") {
       try { return withSecurityHeaders(await handleSitemap(env)); } catch (e) { /* fall back to static */ }
     }
-    return withSecurityHeaders(await env.ASSETS.fetch(request));
+    return withSecurityHeaders(withAssetCaching(url.pathname, await env.ASSETS.fetch(request)));
   },
 
   async scheduled(event, env, ctx) {
@@ -84,6 +84,38 @@ const CSP = "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ances
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; " +
   "connect-src 'self' https://*.googleapis.com https://*.google.com https://*.firebaseio.com https://*.cloudfunctions.net; " +
   "worker-src 'self' blob:; manifest-src 'self'; upgrade-insecure-requests";
+
+// Angular's content-hashed build output (main-XXXXXXXX.js, chunk-XXXXXXXX.js,
+// styles-XXXXXXXX.css, media/*-XXXXXXXX.*) never changes under the same name.
+const HASHED_ASSET = /-[A-Z0-9]{8}\.(?:js|mjs|css|woff2?|ttf|png|jpe?g|webp|avif|gif|svg)$/;
+
+/**
+ * Browser caching for static assets (the ASSETS default is max-age=0 +
+ * revalidate on every file, every visit):
+ *  - hashed bundles: cached for a year, immutable (new deploys get new names);
+ *  - the HTML shell, sw.js and the manifest: always revalidated so a deploy is
+ *    picked up on the next visit;
+ *  - other public files (logo, icons, placeholders): one day, then revalidate.
+ * Never marks an HTML response immutable (e.g. the SPA fallback answering a
+ * request for a chunk that no longer exists after a deploy).
+ */
+function withAssetCaching(pathname, res) {
+  if (res.status !== 200 && res.status !== 304) return res;
+  const type = res.headers.get("Content-Type") || "";
+  let cc;
+  if (type.indexOf("text/html") !== -1 || pathname === "/sw.js" || pathname.endsWith(".webmanifest")) {
+    cc = "no-cache";
+  } else if (HASHED_ASSET.test(pathname)) {
+    cc = "public, max-age=31536000, immutable";
+  } else if (/\.(?:png|jpe?g|webp|avif|gif|svg|ico|woff2?)$/.test(pathname)) {
+    cc = "public, max-age=86400, stale-while-revalidate=604800";
+  } else {
+    return res;
+  }
+  const headers = new Headers(res.headers);
+  headers.set("Cache-Control", cc);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: headers });
+}
 
 function withSecurityHeaders(res) {
   const headers = new Headers(res.headers);

@@ -19,7 +19,7 @@ export class ReferralService {
   readonly ineligible = signal(false);
 
   async load(): Promise<void> {
-    const user = getAuthInstance().currentUser;
+    const user = (await getAuthInstance()).currentUser;
     if (!user) {
       this.info.set(null);
       return;

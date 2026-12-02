@@ -1,7 +1,6 @@
 import { Component, OnDestroy, computed, effect, inject, signal } from '@angular/core';
 import { NgTemplateOutlet } from '@angular/common';
 import { RouterLink, Router, ActivatedRoute } from '@angular/router';
-import { FormsModule } from '@angular/forms';
 import { ProductsService } from '@core/services/products.service';
 import { CartService } from '@core/services/cart.service';
 import { ContentService } from '@core/services/content.service';
@@ -9,12 +8,12 @@ import { SeoService } from '@core/services/seo.service';
 import { FavoritesService } from '@core/services/favorites.service';
 import { IconComponent } from '@shared/components/icon/icon.component';
 import { Product, effectivePrice, isOnSale } from '@core/models';
-import { formatPrice, optimizedImage, productImage, sizeOptions, sizeEffectivePrice, sizeOnSale, sizeAvailable, fromPrice } from '@core/utils';
+import { formatPrice, optimizedImage, imageSrcset, productImage, sizeOptions, sizeEffectivePrice, sizeOnSale, sizeAvailable, fromPrice, CARD_WIDTHS, CARD_SIZES } from '@core/utils';
 
 @Component({
   selector: 'app-shop',
   standalone: true,
-  imports: [RouterLink, IconComponent, NgTemplateOutlet, FormsModule],
+  imports: [RouterLink, IconComponent, NgTemplateOutlet],
   templateUrl: './shop.component.html',
   styleUrl: './shop.component.scss',
 })
@@ -91,6 +90,8 @@ export class ShopComponent implements OnDestroy {
   eff = effectivePrice;
   onSale = isOnSale;
   img = productImage;
+  readonly cardSizes = CARD_SIZES;
+  srcset(url: string): string { return imageSrcset(url, CARD_WIDTHS); }
   avgRounded(p: Product): number {
     return (p.ratingCount || 0) > 0 ? Math.round((p.ratingSum || 0) / (p.ratingCount || 1)) : 0;
   }
@@ -132,6 +133,7 @@ export class ShopComponent implements OnDestroy {
   }
 
   bannerImg(url?: string): string { return optimizedImage(url, 1600); }
+  bannerSrcset(url?: string): string { return imageSrcset(url, [800, 1200, 1600, 2000]); }
 
   bannerErr(ev: Event): void { (ev.target as HTMLImageElement).style.display = 'none'; }
 
@@ -174,6 +176,7 @@ export class ShopComponent implements OnDestroy {
     const el = ev.target as HTMLImageElement;
     if (el.dataset['fallback']) { el.style.visibility = 'hidden'; return; }
     el.dataset['fallback'] = '1';
+    el.removeAttribute('srcset');
     el.src = 'placeholder-men.jpg';
   }
 }

@@ -145,10 +145,18 @@ ul[class], ol[class] { list-style: none; margin: 0; padding: 0; }
 /* ---------- Header ---------- */
 .site-header {
   position: sticky; top: 0; z-index: 30;
-  background: rgba(255, 253, 249, 0.92);
-  -webkit-backdrop-filter: saturate(1.4) blur(10px);
-  backdrop-filter: saturate(1.4) blur(10px);
+  /* Phones: solid bar. A backdrop blur on a sticky header re-blurs the
+     content (product images) under it on every scroll frame — the main source
+     of scroll jank on mid-range phones. Desktop keeps the frosted look. */
+  background: rgba(255, 253, 249, 0.98);
   border-bottom: 1px solid var(--line);
+}
+@media (min-width: 768px) and (hover: hover) {
+  .site-header {
+    background: rgba(255, 253, 249, 0.92);
+    -webkit-backdrop-filter: saturate(1.4) blur(10px);
+    backdrop-filter: saturate(1.4) blur(10px);
+  }
 }
 .header-inner {
   max-width: var(--maxw); margin: 0 auto; height: var(--header-h);
@@ -833,9 +841,9 @@ input[readonly] { background: var(--surface-2); }
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
     display: flex; align-items: center; gap: var(--s-3);
     padding: 10px calc(var(--gutter) + var(--safe-r)) calc(10px + var(--safe-b)) calc(var(--gutter) + var(--safe-l));
-    background: rgba(255, 253, 249, 0.97); border-top: 1px solid var(--line);
+    background: rgba(255, 253, 249, 0.99); border-top: 1px solid var(--line);
     box-shadow: 0 -8px 24px rgba(40, 32, 24, 0.08);
-    -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+    /* No backdrop blur: it re-blurs every scroll frame on phones; the bar is ~opaque anyway. */
     animation: barUp 0.25s var(--ease);
   }
   .buy-bar .btn { flex: none; }
@@ -994,8 +1002,8 @@ input[readonly] { background: var(--surface-2); }
   .pay-bar {
     position: sticky; bottom: 0; z-index: 5;
     margin: var(--s-2) calc(-1 * var(--gutter)) 0; padding: var(--s-3) var(--gutter) calc(var(--s-3) + var(--safe-b));
-    background: rgba(247, 244, 239, 0.96); border-top: 1px solid var(--line);
-    -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+    background: rgba(247, 244, 239, 0.99); border-top: 1px solid var(--line);
+    /* No backdrop blur on phones (scroll jank); background is near-opaque. */
   }
   .pay-fine { margin-top: var(--s-2); }
   body.on-checkout .whatsapp-fab { display: none; }

@@ -3,7 +3,7 @@
     <section class="hero" [class.has-image]="!!hero().heroImageUrl"
              [style.background-image]="hero().heroImageUrl ? 'url(' + bannerImg(hero().heroImageUrl) + ')' : null">
       <div class="hero-inner">
-        <img class="hero-mark" src="logo-mark.png" alt="" width="104" height="104" />
+        <img class="hero-mark" src="logo-mark-208.png" alt="" width="104" height="104" />
         <h1>{{ hero().heroTitle || 'KAUĀ FRAGRANCES' }}</h1>
         <p class="tagline">{{ hero().heroSubtitle || '"one spray to last the day"' }}</p>
         <button type="button" class="btn hero-cta" [class.primary]="!hero().heroImageUrl" [class.light]="!!hero().heroImageUrl"
@@ -25,8 +25,10 @@
                [attr.aria-hidden]="i !== slide() ? 'true' : null"
                [attr.inert]="i !== slide() ? '' : null">
             @if (b.imageUrl) {
-              <img class="slide-img" [src]="bannerImg(b.imageUrl)" [alt]="b.title || 'Kauā Fragrances promotion'"
-                   [attr.loading]="i === 0 ? 'eager' : 'lazy'" (error)="bannerErr($event)" />
+              <img class="slide-img" [src]="bannerImg(b.imageUrl)" [attr.srcset]="bannerSrcset(b.imageUrl) || null"
+                   sizes="(min-width: 1240px) 1200px, 100vw" [alt]="b.title || 'Kauā Fragrances promotion'"
+                   [attr.loading]="i === 0 ? 'eager' : 'lazy'" [attr.fetchpriority]="i === 0 ? 'high' : 'low'"
+                   decoding="async" (error)="bannerErr($event)" />
             }
             @if (b.title || b.subtitle || b.ctaText) {
               <div class="slide-body">
@@ -78,7 +80,7 @@
           </label>
           <label class="sort-field">
             <span class="sr-only">Sort by</span>
-            <select class="sort-select" [ngModel]="sort()" (ngModelChange)="sort.set($event)">
+            <select class="sort-select" [value]="sort()" (change)="sort.set($any($event.target).value)">
               <option value="featured">Featured</option>
               <option value="newest">Newest</option>
               <option value="price-asc">Price: low–high</option>
@@ -141,7 +143,8 @@
           <app-icon name="heart" [size]="18" [filled]="fav.has(p.id)" />
         </button>
         <a class="thumb" [routerLink]="['/product', p.id]" tabindex="-1" aria-hidden="true">
-          <img [src]="img(p)" alt="" loading="lazy" decoding="async" (error)="imgErr($event)" />
+          <img [src]="img(p)" [attr.srcset]="srcset(img(p)) || null" [attr.sizes]="cardSizes" alt=""
+               width="400" height="500" loading="lazy" decoding="async" (error)="imgErr($event)" />
           <span class="badges">
             @if (!anyAvailable(p)) { <span class="badge-tag dark">Sold out</span> }
             @else if (anySale(p)) { <span class="badge-tag gold">Sale</span> }

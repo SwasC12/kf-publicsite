@@ -2,7 +2,7 @@ import { Component, DestroyRef, ElementRef, computed, effect, inject, signal, vi
 import { FormsModule } from '@angular/forms';
 import { RouterLink, ActivatedRoute } from '@angular/router';
 import { toSignal } from '@angular/core/rxjs-interop';
-import { addDoc, collection } from 'firebase/firestore';
+import { addDoc, collection } from 'firebase/firestore/lite';
 import { getDb } from '@core/firebase/firebase';
 import { ProductsService } from '@core/services/products.service';
 import { CartService } from '@core/services/cart.service';
@@ -12,7 +12,7 @@ import { ReviewsService } from '@core/services/reviews.service';
 import { IconComponent } from '@shared/components/icon/icon.component';
 import { ContentService } from '@core/services/content.service';
 import { Product, ProductSizeKey, effectivePrice, isOnSale } from '@core/models';
-import { formatPrice, optimizedImage, placeholderFor, isCustomImage, productImage, sizeOptions, sizeEffectivePrice, sizeOnSale, sizeAvailable, fromPrice } from '@core/utils';
+import { formatPrice, optimizedImage, imageSrcset, thumbImage, CARD_WIDTHS, CARD_SIZES, placeholderFor, isCustomImage, productImage, sizeOptions, sizeEffectivePrice, sizeOnSale, sizeAvailable, fromPrice } from '@core/utils';
 
 @Component({
   selector: 'app-product',
@@ -130,6 +130,10 @@ export class ProductComponent {
   }
 
   img = productImage;
+  thumb = thumbImage;
+  readonly cardSizes = CARD_SIZES;
+  cardSrcset(url: string): string { return imageSrcset(url, CARD_WIDTHS); }
+  mainSrcset(url: string): string { return imageSrcset(url, [600, 900, 1200]); }
 
   async notifyMe(p: Product): Promise<void> {
     const email = this.notifyEmail.trim();
@@ -155,7 +159,7 @@ export class ProductComponent {
     const imgs = [p.imageUrl, ...(p.gallery ?? [])]
       .filter((x): x is string => isCustomImage(x))
       .map((x) => optimizedImage(x, 1200));
-    return imgs.length ? imgs : [placeholderFor(p.gender)];
+    return imgs.length ? imgs : [optimizedImage(placeholderFor(p.gender), 1200)];
   }
   /** Image Manager slot for a gender + size, when the admin uploaded one. */
   sizeSlotImage(gender: string | undefined, sizeKey: ProductSizeKey | undefined): string | undefined {

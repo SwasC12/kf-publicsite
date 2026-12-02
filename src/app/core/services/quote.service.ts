@@ -47,7 +47,7 @@ export class QuoteService {
 
   private async fetchQuote(body: unknown, key: string, n: number): Promise<void> {
     try {
-      const user = getAuthInstance().currentUser;
+      const user = (await getAuthInstance()).currentUser;
       const token = user ? await user.getIdToken().catch(() => '') : '';
       const res = await fetch('/api/quote', {
         method: 'POST',

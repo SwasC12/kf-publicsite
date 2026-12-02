@@ -21,7 +21,7 @@
           @for (i of cart.items(); track i.productId + '|' + (i.sizeKey || '')) {
             <li class="cart-row">
               <a class="cart-thumb" [routerLink]="['/product', i.productId]" tabindex="-1" aria-hidden="true">
-                @if (i.imageUrl) { <img [src]="i.imageUrl" alt="" (error)="imgErr($event)" /> }
+                @if (i.imageUrl) { <img [src]="thumb(i.imageUrl)" alt="" loading="lazy" decoding="async" (error)="imgErr($event)" /> }
                 @else { <span class="thumb-fallback"><app-icon name="droplet" [size]="28" /></span> }
               </a>
               <div class="cart-info">

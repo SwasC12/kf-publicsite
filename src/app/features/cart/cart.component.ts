@@ -5,7 +5,7 @@ import { SettingsService } from '@core/services/settings.service';
 import { QuoteService } from '@core/services/quote.service';
 import { AuthService } from '@core/services/auth.service';
 import { IconComponent } from '@shared/components/icon/icon.component';
-import { formatPrice } from '@core/utils';
+import { formatPrice, thumbImage } from '@core/utils';
 
 @Component({
   selector: 'app-cart',
@@ -43,5 +43,6 @@ export class CartComponent {
   saving(productId: string, sizeKey?: string | null): number {
     return this.quotes.lineSaving(productId, sizeKey);
   }
+  thumb = thumbImage;
   imgErr(ev: Event): void { (ev.target as HTMLImageElement).style.visibility = 'hidden'; }
 }

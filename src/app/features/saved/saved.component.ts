@@ -5,7 +5,7 @@ import { CartService } from '@core/services/cart.service';
 import { SeoService } from '@core/services/seo.service';
 import { IconComponent } from '@shared/components/icon/icon.component';
 import { Product, effectivePrice, isOnSale } from '@core/models';
-import { formatPrice, productImage, sizeOptions, sizeOnSale, sizeAvailable, fromPrice } from '@core/utils';
+import { formatPrice, productImage, imageSrcset, CARD_WIDTHS, CARD_SIZES, sizeOptions, sizeOnSale, sizeAvailable, fromPrice } from '@core/utils';
 
 @Component({
   selector: 'app-saved',
@@ -22,6 +22,8 @@ export class SavedComponent {
   eff = effectivePrice;
   onSale = isOnSale;
   img = productImage;
+  readonly cardSizes = CARD_SIZES;
+  srcset(url: string): string { return imageSrcset(url, CARD_WIDTHS); }
   imgErr(ev: Event): void { (ev.target as HTMLImageElement).style.visibility = 'hidden'; }
   hasSizes(p: Product): boolean { return sizeOptions(p).length > 1; }
   anySale(p: Product): boolean { return sizeOptions(p).some((o) => sizeOnSale(o.size)); }
