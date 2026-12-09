@@ -41,26 +41,83 @@ In the Pages project → **Custom domains** → add **kauafragrances.co.za** (an
 `www`). Easiest if the domain's DNS is on Cloudflare (Cloudflare auto-configures
 the records); otherwise add the CNAME it shows you at your registrar.
 
-## Transactional email (Resend)
+## Email (Amazon SES, pay-as-you-go)
 
-Sign-up and order emails are sent by the Worker (`worker/index.js`) via
-[Resend](https://resend.com) — the API key is a Worker **secret**, never in the
-browser. Sends a welcome email (from hello@) on sign-up and an order confirmation
-(from orders@) on checkout, plus a "new order" heads-up to orders@.
+Every email — sign-up, password reset, order receipts and status updates, the
+"new order" heads-up to orders@, restock notices, test sends and newsletters —
+is sent by the Worker (`worker/index.js` → `worker/ses.js`) through the Amazon
+SES v2 API. The AWS keys are Worker **secrets**, never in the browser.
 
-One-time setup (free tier: 3,000 emails/month):
+### Spend guard (so the card can never run away)
 
-1. Create a free Resend account → **Domains → Add domain** → `kauafragrances.co.za`.
-2. Resend shows a few DNS records (DKIM + SPF, usually on a `send` subdomain, and
-   a DMARC record). Add them in **Cloudflare → DNS** (leave your Zoho MX/TXT
-   alone — Resend uses its own subdomain for sending, so they don't clash). Wait
-   for Resend to mark the domain **Verified**.
-3. Resend → **API Keys → Create** → copy the key.
-4. Cloudflare → **Workers & Pages → kf-publicsite → Settings → Variables and
-   Secrets → Add** → name `RESEND_API_KEY`, type **Secret**, paste the key → Save.
-   (Or `npx wrangler secret put RESEND_API_KEY`.)
-5. Redeploy (a push does this automatically). Until the key is set, the endpoint
-   returns 503 and the site simply skips sending — nothing breaks.
+Every email goes through one function, `sendEmail()`, which **reserves** the
+email on two Firestore counters before anything is handed to SES:
+`counters/email-day-YYYY-MM-DD` and `counters/email-month-YYYY-MM` (SAST).
+
+- Limits: `EMAIL_DAILY_LIMIT` (default **300**) and `EMAIL_MONTHLY_LIMIT`
+  (default **3000**). Hard ceilings in the code that no setting can exceed:
+  **1000/day** and **10000/month**. 10,000 SES emails ≈ US$1 (~R18).
+- Over a limit → the email is **not sent**, the error says which limit, and
+  `counters/email-blocked` records when and why (shown on the admin Emails page).
+- If the counters can't be updated (Firestore down / not configured) → **nothing
+  is sent** (fails closed).
+- A newsletter is refused up front if it has more subscribers than the month has
+  emails left. It goes out one email at a time, at most `NEWSLETTER_PER_RUN`
+  (default 40, hard max 200) per run, ≤ 5/second; the 10-minute cron sends the
+  rest. Progress (`sendCursor`, `stats`) is on the newsletter doc, and a lease
+  (`sendLeaseUntil`) stops two runs from ever mailing the same person.
+- The admin Emails page shows "Emails sent: today x/300 · this month y/3000"
+  (from `GET /api/email/usage`).
+
+Extra belt-and-braces in AWS (recommended): **Billing → Budgets → Create budget**
+with an email alert at US$1, and keep SES's own account sending quota low.
+
+### One-time setup
+
+1. AWS console → switch to the region you'll send from (default in
+   `wrangler.jsonc`: **eu-north-1**, Stockholm — the region the AWS account is
+   set up for). `SES_REGION` **must** be the region where the domain is verified.
+2. **SES → Identities → Create identity → Domain** → `kauafragrances.co.za`,
+   Easy DKIM (RSA 2048). Add the 3 DKIM CNAME records in **Cloudflare → DNS**
+   (DNS only, grey cloud). Leave the Zoho MX/TXT records alone. Add a DMARC TXT
+   record if there isn't one yet. Wait for **Verified**.
+3. New SES accounts are in the **sandbox** (can only send to verified addresses).
+   **SES → Account dashboard → Request production access** (transactional +
+   opt-in newsletter, explain the unsubscribe link).
+4. **IAM → Users → Create user** `kf-worker-ses` (no console access) with only
+   this inline policy (replace ACCOUNT_ID; if you set `SES_CONFIGURATION_SET`
+   also add `arn:aws:ses:eu-north-1:ACCOUNT_ID:configuration-set/NAME`):
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [{
+       "Effect": "Allow",
+       "Action": "ses:SendEmail",
+       "Resource": "arn:aws:ses:eu-north-1:ACCOUNT_ID:identity/kauafragrances.co.za",
+       "Condition": { "StringLike": { "ses:FromAddress": ["hello@kauafragrances.co.za", "orders@kauafragrances.co.za"] } }
+     }]
+   }
+   ```
+
+   While still in the sandbox, SES may also check the (verified) recipient
+   identities — add their identity ARNs to `Resource` for testing.
+   Then **Security credentials → Create access key** (application outside AWS).
+5. Worker secrets (Cloudflare → Workers & Pages → kf-publicsite → Settings →
+   Variables and Secrets, type **Secret**), or:
+
+   ```bash
+   npx wrangler secret put AWS_ACCESS_KEY_ID
+   npx wrangler secret put AWS_SECRET_ACCESS_KEY
+   ```
+
+   `SES_REGION` is a plain var in `wrangler.jsonc`. Optional plain vars:
+   `EMAIL_DAILY_LIMIT`, `EMAIL_MONTHLY_LIMIT`, `NEWSLETTER_PER_RUN`,
+   `SES_CONFIGURATION_SET`.
+6. Delete the old `RESEND_API_KEY` secret — it is no longer used.
+
+Until the AWS secrets are set, the email endpoints return 503 and the site
+simply skips sending — nothing breaks.
 
 ### After deploying
 
@@ -71,7 +128,7 @@ from the hosted site.
 ## Fill these in before going live
 
 - **Worker secrets** — `YOCO_SECRET_KEY`, `YOCO_WEBHOOK_SECRET`, `FIREBASE_SERVICE_ACCOUNT`,
-  `RESEND_API_KEY` (Cloudflare → Workers & Pages → kf-publicsite → Settings → Variables and Secrets).
+  `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `NEWSLETTER_SECRET` (Cloudflare → Workers & Pages → kf-publicsite → Settings → Variables and Secrets).
 
 ## Shared Firebase setup (do once, for BOTH apps)
 
@@ -110,8 +167,9 @@ npx wrangler secret put ADMIN_UID
 # Optional: only for server-side scripts; the browser admin app uses its ID token.
 npx wrangler secret put ADMIN_API_KEY
 
-# Resend key (already used by the order emails)
-npx wrangler secret put RESEND_API_KEY
+# Amazon SES keys (all emails; see "Email (Amazon SES)" above)
+npx wrangler secret put AWS_ACCESS_KEY_ID
+npx wrangler secret put AWS_SECRET_ACCESS_KEY
 ```
 
 Until `FIREBASE_SERVICE_ACCOUNT` is set, `/api/place-order` and

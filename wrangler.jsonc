@@ -11,8 +11,15 @@
     // Let the Worker add security headers / serve the SPA on every request.
     "run_worker_first": true
   },
-  // Release stock from abandoned unpaid card checkouts every 10 minutes.
+  // Every 10 minutes: release stock from abandoned unpaid card checkouts, send due
+  // newsletters and continue newsletters that are part-way through sending.
   "triggers": { "crons": ["*/10 * * * *"] },
+  // Amazon SES (email). SES_REGION MUST be the region where kauafragrances.co.za is
+  // verified in SES (eu-north-1 = Stockholm). Secrets (not here): AWS_ACCESS_KEY_ID,
+  // AWS_SECRET_ACCESS_KEY. Optional vars: SES_CONFIGURATION_SET, EMAIL_DAILY_LIMIT
+  // (default 300, hard max 1000), EMAIL_MONTHLY_LIMIT (default 3000, hard max 10000),
+  // NEWSLETTER_PER_RUN (default 40, hard max 200).
+  "vars": { "SES_REGION": "eu-north-1", "EMAIL_DAILY_LIMIT": "300", "EMAIL_MONTHLY_LIMIT": "3000", "NEWSLETTER_PER_RUN": "30" },
   // Edge rate limit for /api/* — shared by every Worker instance (per path + IP).
   // Used by edgeLimit() in worker/index.js; the Worker fails open if it's missing.
   "ratelimits": [

@@ -132,6 +132,8 @@ function applyCommit(body) {
   return null;
 }
 let lastCommit = null;
+const emailCounters = new Map(); // 'counters/email-…#count' -> number
+const sesCalls = () => calls.filter((c) => c.url.includes('.amazonaws.com/v2/email/outbound-emails'));
 let patches = [];
 let yocoStatus = 'completed';
 const S = (v) => ({ stringValue: v });
@@ -203,6 +205,18 @@ globalThis.fetch = async function (input, opts) {
   if (url.endsWith(':beginTransaction')) return json({ transaction: 'tx1' });
   if (url.endsWith(':commit')) {
     const body = JSON.parse(opts.body);
+    // Email spend counters (counters/email-*): kept apart so order checks on lastCommit/commits are unaffected.
+    if (body.writes && body.writes.length && body.writes.every((w) => w.update && docPath(w.update.name).startsWith('counters/'))) {
+      return json({ writeResults: body.writes.map((w) => {
+        const path = docPath(w.update.name);
+        const vals = (w.updateTransforms || []).map((t) => {
+          const next = (emailCounters.get(path + '#' + t.fieldPath) || 0) + Number(dec(t.increment));
+          emailCounters.set(path + '#' + t.fieldPath, next);
+          return enc(next);
+        });
+        return { transformResults: vals };
+      }) });
+    }
     lastCommit = body;
     commits.push(body);
     if (failCommits > 0) { failCommits--; return json({ error: { code: 409, message: 'Transaction aborted', status: 'ABORTED' } }, 409); }
@@ -222,12 +236,14 @@ globalThis.fetch = async function (input, opts) {
     }
     return json({ error: { message: 'INVALID_ID_TOKEN' } }, 400);
   }
-  if (url.includes('api.resend.com')) return json({ id: 'email-1' });
+  if (url.includes('.amazonaws.com/v2/email/outbound-emails')) return json({ MessageId: 'email-1' });
   return json({ error: { code: 500, message: 'unexpected ' + url, status: 'INTERNAL' } }, 500);
 };
 
 const env = {
-  RESEND_API_KEY: 're_test',
+  AWS_ACCESS_KEY_ID: 'AKIDTEST',
+  AWS_SECRET_ACCESS_KEY: 'secret-test',
+  SES_REGION: 'eu-north-1',
   FIREBASE_SERVICE_ACCOUNT: sa,
   ADMIN_API_KEY: 'admin-secret',
   ADMIN_UID: 'uid1',
@@ -274,7 +290,7 @@ check('promo use reserved at placement', !!lastCommit && lastCommit.writes.some(
 check('card checkout redirect returned', data.redirectUrl === 'https://pay.yoco.com/c/ch_1', data.redirectUrl);
 check('order is card (yoco)', data.order && data.order.paymentMethod === 'yoco');
 check('stock reserved on order', data.order && data.order.stockReserved === true);
-check('no emails before payment', calls.filter((c) => c.url.includes('api.resend.com')).length === 0);
+check('no emails before payment', sesCalls().length === 0);
 check('writes omit HTTP prefix', !!lastCommit && lastCommit.writes.filter((w) => w.update && w.update.name).every((w) => !w.update.name.startsWith('http')));
 
 // 1b. A sized product prices and decrements the selected size.
@@ -371,15 +387,23 @@ calls = []; lastCommit = null; patches = [];
 res = await worker.fetch(request('/api/confirm-payment', { orderId: 'ord_shipped' }), env);
 data = await res.json();
 check('shipped order stays shipped', data.status === 'shipped' && !lastCommit, data);
-check('no payment email for shipped order', calls.filter((c) => c.url.includes('api.resend.com')).length === 0);
+check('no payment email for shipped order', sesCalls().length === 0);
 
 // 11. A late payment on an expired checkout revives the order.
-calls = []; lastCommit = null; patches = [];
+calls = []; lastCommit = null; patches = []; emailCounters.clear();
 res = await worker.fetch(request('/api/confirm-payment', { orderId: 'ord_expired' }), env);
 data = await res.json();
 const revive = lastCommit && lastCommit.writes[0].update.fields;
 check('expired + paid -> paid', data.status === 'paid' && revive && revive.status.stringValue === 'paid', data);
 check('revived order flagged', !!revive && revive.revivedAfterExpiry && revive.revivedAfterExpiry.booleanValue === true);
+{
+  const receipt = sesCalls().map((c) => JSON.parse(c.opts.body)).find((b) => b.Destination.ToAddresses[0] === 'late@example.com');
+  check('receipt sent through Amazon SES (eu-north-1, signed)', !!receipt && sesCalls()[0].url === 'https://email.eu-north-1.amazonaws.com/v2/email/outbound-emails' &&
+    /^AWS4-HMAC-SHA256 Credential=AKIDTEST\/\d{8}\/eu-north-1\/ses\/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=[0-9a-f]{64}$/.test(sesCalls()[0].opts.headers.Authorization),
+    sesCalls()[0] && sesCalls()[0].opts.headers);
+  const dayKey = [...emailCounters.keys()].find((k) => k.startsWith('counters/email-day-'));
+  check('every order email is counted by the spend guard', !!dayKey && emailCounters.get(dayKey) === sesCalls().length, [...emailCounters.entries()]);
+}
 
 // 12. Payment on an order the admin cancelled is flagged, not revived.
 calls = []; lastCommit = null; patches = [];

@@ -1,7 +1,8 @@
 // Cloudflare Worker for Kauā Fragrances.
 // - Serves the static Angular app (via the ASSETS binding).
-// - POST /api/send-email sends transactional emails via Resend.
-//   The RESEND_API_KEY is a Worker secret (never exposed to the browser).
+// - POST /api/send-email sends transactional emails via Amazon SES (worker/ses.js).
+//   The AWS keys are Worker secrets (never exposed to the browser). Every email
+//   goes through sendEmail(), which enforces the daily/monthly spend guard.
 // - Prices every cart with the shared promotion engine (shared/promotions).
 
 import {
@@ -10,6 +11,7 @@ import {
 import {
   renderEmail, normalizeTemplate, defaultTemplate, templateInfo, sampleVars, orderVars, baseVars, productCard,
 } from "../shared/email/render.ts";
+import { sendSes, sesConfigured } from "./ses.js";
 
 const FROM_HELLO = 'Kauā Fragrances <hello@kauafragrances.co.za>';
 const FROM_ORDERS = 'Kauā Fragrances <orders@kauafragrances.co.za>';
@@ -48,10 +50,17 @@ export default {
       // admin token/key (status/restock), so it may be called from the admin app
       // on its own domain. Public order/promo endpoints stay origin-locked.
       // /api/cloudinary-sign is admin-token protected in the same way.
-      // /api/email/test and /api/newsletter/send are admin-token only, too.
+      // /api/email/test, /api/newsletter/send and /api/email/usage are admin-token only, too.
       if (url.pathname !== "/api/send-email" && url.pathname !== "/api/cloudinary-sign" &&
-          url.pathname !== "/api/email/test" && url.pathname !== "/api/newsletter/send" && !originAllowed(origin, env)) {
+          url.pathname !== "/api/email/test" && url.pathname !== "/api/newsletter/send" &&
+          url.pathname !== "/api/email/usage" && !originAllowed(origin, env)) {
         return json({ error: "Origin not allowed" }, 403);
+      }
+      if (url.pathname === "/api/email/usage" && request.method === "GET") {
+        if (!(await edgeLimit(env, url.pathname + ":" + clientIp(request)))) {
+          return cors(json({ error: "Too many requests. Please wait a minute." }, 429), request);
+        }
+        return cors(await handleEmailUsage(request, env), request);
       }
       if (url.pathname === "/api/yoco/webhook" && (request.method === "GET" || request.method === "HEAD")) {
         return new Response("ok", { status: 200, headers: { "Content-Type": "text/plain" } });
@@ -262,7 +271,7 @@ function pickSizeKey(sizes, wanted) {
 }
 
 async function handleSend(request, env) {
-  if (!env.RESEND_API_KEY) return json({ error: "Email not configured" }, 503);
+  if (!emailConfigured(env)) return json({ error: "Email not configured" }, 503);
 
   let body;
   try {
@@ -293,7 +302,7 @@ async function handleSend(request, env) {
       await sendEmail(env, Object.assign({ from: FROM_HELLO, to, replyTo: "hello@kauafragrances.co.za" }, mail));
       return json({ ok: true });
     } catch (e) {
-      return json({ error: "Send failed" }, 502);
+      return sendFailed(e);
     }
   }
 
@@ -308,7 +317,7 @@ async function handleSend(request, env) {
       await sendEmail(env, Object.assign({ from: FROM_HELLO, to, replyTo: "hello@kauafragrances.co.za" }, mail));
       return json({ ok: true });
     } catch (e) {
-      return json({ error: "Send failed" }, 502);
+      return sendFailed(e);
     }
   }
 
@@ -335,7 +344,7 @@ async function handleSend(request, env) {
       await sendEmail(env, Object.assign({ from: FROM_ORDERS, to, replyTo: "orders@kauafragrances.co.za" }, mail));
       return json({ ok: true });
     } catch (e) {
-      return json({ error: "Send failed" }, 502);
+      return sendFailed(e);
     }
   }
 
@@ -367,7 +376,7 @@ async function cancelNewOrder(env, order) {
 }
 
 async function handleRequestPasswordReset(request, env) {
-  if (!env.FIREBASE_SERVICE_ACCOUNT || !env.RESEND_API_KEY) {
+  if (!env.FIREBASE_SERVICE_ACCOUNT || !emailConfigured(env)) {
     return json({ error: "Password reset is temporarily unavailable." }, 503);
   }
   if (!rateLimit("pwreq:" + clientIp(request), 5, 3600000)) {
@@ -897,7 +906,7 @@ async function settleOrderPaid(env, order, paymentId) {
   } catch (e) { /* never block a confirmed payment */ }
 
   const paidOrder = Object.assign({}, current, { status: "paid", paidAt: now });
-  if (env.RESEND_API_KEY && current.customer && current.customer.email) {
+  if (emailConfigured(env) && current.customer && current.customer.email) {
     try {
       const mail = await composeEmail(env, "order-receipt", orderVars(paidOrder, SITE_URL), {
         subject: "Payment received — order " + current.reference,
@@ -919,7 +928,7 @@ async function settleOrderPaid(env, order, paymentId) {
 /** Push + email the shop owner. Best effort. */
 async function alertAdmin(env, title, body, order) {
   try { await sendPush(env, title, body, "orders"); } catch (e) { /* ignore */ }
-  if (!env.RESEND_API_KEY) return;
+  if (!emailConfigured(env)) return;
   try {
     const vars = Object.assign(order ? orderVars(order, SITE_URL) : baseVars(SITE_URL), { alert: { title: title, body: body } });
     const mail = await composeEmail(env, order ? "admin-new-order" : "admin-alert", vars, {
@@ -1881,7 +1890,7 @@ class Firestore {
 
   /** Commit writes, inside `tx` when given (else a plain atomic batch). */
   async commit(tx, writes) {
-    await this.call(":commit", { method: "POST", body: tx ? { transaction: tx, writes: writes } : { writes: writes } });
+    return await this.call(":commit", { method: "POST", body: tx ? { transaction: tx, writes: writes } : { writes: writes } });
   }
 
   async idToolkit(path, body) {
@@ -2489,13 +2498,194 @@ function fromFsValue(v) {
   return null;
 }
 
-async function sendEmail(env, { from, to, subject, html, text, replyTo, headers }) {
-  const res = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ from, to, subject, html, text: text || undefined, reply_to: replyTo, headers: headers || undefined }),
-  });
-  if (!res.ok) throw new Error(`resend ${res.status}: ${await res.text()}`);
+// ---------- email sending + spend guard ----------
+//
+// EVERY email the Worker sends goes through sendEmail(). Before anything is
+// handed to Amazon SES it reserves the recipients on two Firestore counters
+// (counters/email-day-YYYY-MM-DD and counters/email-month-YYYY-MM, SAST) with
+// one atomic increment. Over the daily or monthly limit → nothing is sent, the
+// reservation is rolled back and counters/email-blocked records why. If the
+// counters can't be updated at all, nothing is sent (fails closed).
+
+const EMAIL_DAILY_DEFAULT = 300;
+const EMAIL_MONTHLY_DEFAULT = 3000;
+// Hard ceilings: no env value can raise the limits above these.
+const EMAIL_DAILY_CEILING = 1000;
+const EMAIL_MONTHLY_CEILING = 10000;
+
+/** SES keys + region present. (The spend guard additionally needs Firestore.) */
+function emailConfigured(env) {
+  return sesConfigured(env);
+}
+
+function envLimit(raw, fallback, ceiling) {
+  const n = Math.floor(Number(raw));
+  const v = raw != null && String(raw).trim() !== "" && Number.isFinite(n) && n >= 0 ? n : fallback;
+  return Math.min(v, ceiling);
+}
+
+function emailLimits(env) {
+  return {
+    daily: envLimit(env.EMAIL_DAILY_LIMIT, EMAIL_DAILY_DEFAULT, EMAIL_DAILY_CEILING),
+    monthly: envLimit(env.EMAIL_MONTHLY_LIMIT, EMAIL_MONTHLY_DEFAULT, EMAIL_MONTHLY_CEILING),
+  };
+}
+
+/** SAST (Africa/Johannesburg is UTC+2 all year, no daylight saving). */
+function sastParts(ms) {
+  const iso = new Date((ms == null ? Date.now() : ms) + 2 * 3600000).toISOString();
+  return { day: iso.slice(0, 10), month: iso.slice(0, 7) };
+}
+
+/** Start of the next SAST day / month, in ms. */
+function nextSastDay(ms) {
+  return Date.parse(sastParts(ms).day + "T00:00:00+02:00") + 86400000;
+}
+function nextSastMonth(ms) {
+  const p = sastParts(ms);
+  const y = Number(p.month.slice(0, 4));
+  const m = Number(p.month.slice(5, 7));
+  const next = m === 12 ? (y + 1) + "-01" : y + "-" + String(m + 1).padStart(2, "0");
+  return Date.parse(next + "-01T00:00:00+02:00");
+}
+
+function limitError(message, kind) {
+  const e = httpError(429, message);
+  e.code = "EMAIL_LIMIT";
+  e.kind = kind;
+  return e;
+}
+
+// Reservations made by reserveEmails(); sendEmail() only accepts these.
+const emailTickets = new WeakSet();
+
+async function recordEmailBlocked(fs, reason, kind, count) {
+  try {
+    await fs.patch("counters/email-blocked", { at: Date.now(), reason: reason, kind: kind, attempted: count });
+  } catch (e) { /* best effort; the send is refused either way */ }
+}
+
+/** Atomically add `delta` to today's and this month's counters; returns the new totals. */
+async function bumpEmailCounters(fs, delta, now) {
+  const p = sastParts(now);
+  const at = Date.now();
+  const write = function (id, field, key) {
+    return {
+      update: { name: fs.docRoot + "/counters/" + id, fields: mapFields({ [field]: key, updatedAt: at }) },
+      updateMask: { fieldPaths: [field, "updatedAt"] },
+      updateTransforms: [{ fieldPath: "count", increment: toFs(delta) }],
+    };
+  };
+  const res = await fs.commit(null, [write("email-day-" + p.day, "day", p.day), write("email-month-" + p.month, "month", p.month)]);
+  const wr = res && res.writeResults;
+  const val = function (i) {
+    const t = wr && wr[i] && wr[i].transformResults && wr[i].transformResults[0];
+    const n = t ? fromFsValue(t) : NaN;
+    return typeof n === "number" && Number.isFinite(n) ? n : NaN;
+  };
+  const day = val(0);
+  const month = val(1);
+  if (!Number.isFinite(day) || !Number.isFinite(month)) throw new Error("counter result missing");
+  return { day: day, month: month };
+}
+
+/**
+ * Reserve `count` emails against the daily and monthly limits. Returns a
+ * ticket for sendEmail(). Throws (status 429, code EMAIL_LIMIT) over a limit,
+ * or (503) when the counters can't be updated — nothing may be sent then.
+ */
+async function reserveEmails(env, count) {
+  const n = Math.max(1, Math.floor(Number(count) || 0));
+  const limits = emailLimits(env);
+  if (!env.FIREBASE_SERVICE_ACCOUNT) {
+    throw httpError(503, "Email blocked: the spend counter (Firestore) isn't configured, so nothing was sent.");
+  }
+  let fs = null;
+  let totals;
+  const now = Date.now();
+  try {
+    fs = new Firestore(env);
+    totals = await bumpEmailCounters(fs, n, now);
+  } catch (e) {
+    if (fs) await recordEmailBlocked(fs, "Spend counter could not be updated — email not sent.", "counter", n);
+    throw httpError(503, "Email blocked: the spend counter couldn't be updated, so nothing was sent.");
+  }
+  let err = null;
+  if (totals.day > limits.daily) {
+    err = limitError("Daily email limit reached (" + limits.daily + "). " + (limits.daily >= EMAIL_DAILY_CEILING
+      ? "That is the hard ceiling in the Worker code." : "Raise EMAIL_DAILY_LIMIT if this is expected."), "daily");
+  } else if (totals.month > limits.monthly) {
+    err = limitError("Monthly email limit reached (" + limits.monthly + "). " + (limits.monthly >= EMAIL_MONTHLY_CEILING
+      ? "That is the hard ceiling in the Worker code." : "Raise EMAIL_MONTHLY_LIMIT if this is expected."), "monthly");
+  }
+  if (err) {
+    // Give the reservation back (if this fails the counters stay too high — the safe side).
+    try { await bumpEmailCounters(fs, -n, now); } catch (e) { /* stays reserved */ }
+    await recordEmailBlocked(fs, err.message, err.kind, n);
+    throw err;
+  }
+  const ticket = { remaining: n };
+  emailTickets.add(ticket);
+  return ticket;
+}
+
+/** How many more emails the limits allow right now (for the newsletter pre-check). */
+async function emailAllowance(env, fs) {
+  const limits = emailLimits(env);
+  const p = sastParts();
+  const [d, m] = await Promise.all([fs.get("counters/email-day-" + p.day), fs.get("counters/email-month-" + p.month)]);
+  const today = Math.max(0, Number(d && d.data.count) || 0);
+  const month = Math.max(0, Number(m && m.data.count) || 0);
+  return {
+    limits: limits, today: today, month: month,
+    dayLeft: Math.max(0, limits.daily - today), monthLeft: Math.max(0, limits.monthly - month),
+  };
+}
+
+/**
+ * Send one email through Amazon SES. Every email goes through here.
+ * `ticket` (optional) is a reservation from reserveEmails() — a newsletter
+ * run reserves its whole chunk at once; otherwise this call reserves the
+ * recipients itself before anything is sent.
+ */
+async function sendEmail(env, { from, to, subject, html, text, replyTo, headers }, ticket) {
+  if (!emailConfigured(env)) throw httpError(503, "Email not configured");
+  const recipients = (Array.isArray(to) ? to : [to]).filter(Boolean).length;
+  if (!recipients) throw httpError(400, "No recipient");
+  if (ticket && emailTickets.has(ticket) && ticket.remaining >= recipients) {
+    ticket.remaining -= recipients;
+  } else {
+    await reserveEmails(env, recipients);
+  }
+  return await sendSes(env, { from: from, to: to, subject: subject, html: html, text: text, replyTo: replyTo, headers: headers });
+}
+
+/** Response for a failed send: the spend guard's own message is shown as is. */
+function sendFailed(e) {
+  if (e && e.code === "EMAIL_LIMIT") return json({ error: e.message }, 429);
+  if (e && e.status === 503 && /^Email blocked/.test(String(e.message))) return json({ error: e.message }, 503);
+  return json({ error: "Send failed" }, 502);
+}
+
+/** GET /api/email/usage — admin only: today's / this month's counts, limits, last block. */
+async function handleEmailUsage(request, env) {
+  if (!(await adminAuthorized(request, env))) return json({ error: "Forbidden" }, 403);
+  if (!env.FIREBASE_SERVICE_ACCOUNT) return json({ error: "Firestore not configured" }, 503);
+  try {
+    const fs = new Firestore(env);
+    const [a, b] = await Promise.all([emailAllowance(env, fs), fs.get("counters/email-blocked")]);
+    return json({
+      today: a.today,
+      month: a.month,
+      dailyLimit: a.limits.daily,
+      monthlyLimit: a.limits.monthly,
+      configured: emailConfigured(env),
+      lastBlocked: b && b.data && b.data.at
+        ? { at: Number(b.data.at) || 0, reason: String(b.data.reason || ""), kind: String(b.data.kind || "") } : null,
+    });
+  } catch (e) {
+    return json({ error: "Could not read the email counters." }, 503);
+  }
 }
 
 function normalizeOrder(o) {
@@ -2640,7 +2830,6 @@ function adminOrderHtml(order, headline) {
 
 const HELLO_EMAILS = ["welcome", "restock", "password-reset"];
 const SAMPLE_KEYS = ["customer", "order", "tracking", "product", "reset", "alert"];
-const NEWSLETTER_BATCH = 100; // Resend batch API maximum
 const UNSUBSCRIBE_PATH = "/api/newsletter/unsubscribe";
 
 /**
@@ -2711,7 +2900,7 @@ async function statusOrder(env, given) {
  * unsaved editor content), or { kind: "newsletter", template | newsletterId, to }.
  */
 async function handleEmailTest(request, env) {
-  if (!env.RESEND_API_KEY) return json({ error: "Email not configured" }, 503);
+  if (!emailConfigured(env)) return json({ error: "Email not configured" }, 503);
   if (!(await adminAuthorized(request, env))) return json({ error: "Forbidden" }, 403);
   if (!rateLimit("emailtest:" + clientIp(request), 30, 3600000)) {
     return json({ error: "Too many test emails. Try again later." }, 429);
@@ -2769,7 +2958,7 @@ async function handleEmailTest(request, env) {
       text: r.text,
     });
   } catch (e) {
-    return json({ error: "Send failed" }, 502);
+    return sendFailed(e);
   }
   return json({ ok: true, subject: r.subject });
 }
@@ -2834,98 +3023,261 @@ async function newsletterAudience(fs) {
   return out;
 }
 
-/** Resend batch API (≤100 emails per call), retrying politely on 429. */
-async function sendEmailBatch(env, emails) {
-  for (let attempt = 0; ; attempt++) {
-    const res = await fetch("https://api.resend.com/emails/batch", {
-      method: "POST",
-      headers: { Authorization: "Bearer " + env.RESEND_API_KEY, "Content-Type": "application/json" },
-      body: JSON.stringify(emails),
-    });
-    if (res.ok) return;
-    if (res.status === 429 && attempt < 3) { await sleep(1100 * (attempt + 1)); continue; }
-    throw new Error("resend " + res.status + ": " + String(await res.text()).slice(0, 200));
-  }
+/**
+ * Newsletters go out one email at a time (no batch API), at most
+ * NEWSLETTER_PER_RUN per Worker invocation (default 40, hard max 200) and at
+ * most 5 per second, so every run stays inside the Worker's subrequest limit.
+ * Progress lives on the newsletter doc: subscribers are sent in uid order and
+ * `sendCursor` is the last uid handled, with `stats.sent/failed`. The status
+ * stays "sending" until everyone is done, then "sent". A run holds a lease
+ * (`sendLeaseUntil`, claimed with the doc's updateTime precondition) so two
+ * runs can never mail the same people; the cron picks up any "sending"
+ * newsletter whose lease has expired.
+ */
+const NEWSLETTER_PER_RUN_DEFAULT = 40;
+const NEWSLETTER_PER_RUN_MAX = 200;
+const NEWSLETTER_GAP_MS = 200;               // at most 5 emails per second
+const NEWSLETTER_LEASE_MS = 3 * 60 * 1000;   // a run of 200 takes about 40 s
+const NEWSLETTER_FAIL_STREAK = 3;            // stop a run after this many failures in a row
+const NEWSLETTER_SAVE_EVERY = 10;            // save the cursor this often during a run
+
+function newsletterPerRun(env) {
+  return Math.max(1, envLimit(env.NEWSLETTER_PER_RUN, NEWSLETTER_PER_RUN_DEFAULT, NEWSLETTER_PER_RUN_MAX));
 }
 
 /**
- * Send newsletters/{id} to every subscriber. Claims the doc first (status
- * "sending", guarded by its updateTime) so a double click or the cron can
- * never send it twice. Results are written back to the doc.
+ * Start sending newsletters/{id}: refuses when the list is bigger than what
+ * the monthly email limit still allows, claims the doc (status "sending",
+ * guarded by its updateTime) and sends the first run.
  */
-async function sendNewsletter(env, id, scheduledRun) {
+async function startNewsletter(env, id, scheduledRun) {
   const fs = new Firestore(env);
   const doc = await fs.get("newsletters/" + id);
   if (!doc) throw httpError(404, "Newsletter not found.");
   const nl = doc.data;
-  if (nl.status === "sent" || nl.status === "sending") throw httpError(409, "This newsletter has already been sent.");
+  if (nl.status === "sent") throw httpError(409, "This newsletter has already been sent.");
+  if (nl.status === "sending") throw httpError(409, "This newsletter is already being sent.");
   if (scheduledRun && nl.status !== "scheduled") return null;
   const tpl = normalizeTemplate(nl);
   if (!tpl) throw httpError(400, "Add a subject and at least one block first.");
-  const before = nl.status === "scheduled" ? "scheduled" : "draft";
-  const now = Date.now();
-  try {
-    await fs.commit(null, [{
-      update: { name: fs.docRoot + "/newsletters/" + id, fields: mapFields({ status: "sending", sendStartedAt: now, updatedAt: now }) },
-      updateMask: { fieldPaths: ["status", "sendStartedAt", "updatedAt"] },
-      currentDocument: { updateTime: doc.updateTime },
-    }]);
-  } catch (e) {
-    throw httpError(409, "This newsletter is already being sent.");
-  }
 
   let audience;
   try {
     audience = await newsletterAudience(fs);
   } catch (e) {
-    await fs.patch("newsletters/" + id, { status: before, updatedAt: Date.now() }).catch(function () {});
     throw httpError(503, "Could not load the subscriber list. Nothing was sent.");
   }
   if (!audience.length) {
-    await fs.patch("newsletters/" + id, { status: before === "scheduled" ? "draft" : before, recipients: 0, updatedAt: Date.now() }).catch(function () {});
+    if (nl.status === "scheduled") {
+      await fs.patch("newsletters/" + id, { status: "draft", recipients: 0, updatedAt: Date.now() }).catch(function () {});
+    }
     throw httpError(400, "There are no subscribers yet. Nothing was sent.");
   }
 
+  let allow;
+  try {
+    allow = await emailAllowance(env, fs);
+  } catch (e) {
+    throw httpError(503, "Could not read the email counters. Nothing was sent.");
+  }
+  if (audience.length > allow.monthLeft) {
+    const msg = "Not sent: " + audience.length + " subscribers, but only " + allow.monthLeft + " emails are left this month (" +
+      allow.month + " of " + allow.limits.monthly + " used). Raise EMAIL_MONTHLY_LIMIT or wait until next month.";
+    await recordEmailBlocked(fs, msg, "monthly", audience.length);
+    await fs.patch("newsletters/" + id, { status: "draft", sendNote: msg, updatedAt: Date.now() }).catch(function () {});
+    throw limitError(msg, "monthly");
+  }
+
+  const now = Date.now();
+  const stats = { sent: 0, failed: 0 };
+  const claim = {
+    status: "sending", sendStartedAt: now, sendCursor: "", stats: stats, sendErrors: [], recipients: audience.length,
+    sendLeaseUntil: now + NEWSLETTER_LEASE_MS, perRun: newsletterPerRun(env), sendNote: "", updatedAt: now,
+  };
+  try {
+    await fs.commit(null, [{
+      update: { name: fs.docRoot + "/newsletters/" + id, fields: mapFields(claim) },
+      updateMask: { fieldPaths: Object.keys(claim) },
+      currentDocument: { updateTime: doc.updateTime },
+    }]);
+  } catch (e) {
+    throw httpError(409, "This newsletter is already being sent.");
+  }
+  return await runNewsletter(env, fs, id, tpl, audience, {
+    cursor: "", stats: stats, errors: [], leaseUntil: claim.sendLeaseUntil, first: true,
+  });
+}
+
+/** Continue a "sending" newsletter whose lease has expired (cron). Null when there's nothing to do. */
+async function continueNewsletter(env, fs, id) {
+  const doc = await fs.get("newsletters/" + id);
+  if (!doc) return null;
+  const nl = doc.data;
+  // Only newsletters started by this code (they carry a cursor) are ever continued.
+  if (nl.status !== "sending" || typeof nl.sendCursor !== "string") return null;
+  if ((Number(nl.sendLeaseUntil) || 0) > Date.now()) return null; // another run holds it, or it's paused
+  const now = Date.now();
+  const leaseUntil = now + NEWSLETTER_LEASE_MS;
+  try {
+    await fs.commit(null, [{
+      update: { name: fs.docRoot + "/newsletters/" + id, fields: mapFields({ sendLeaseUntil: leaseUntil, updatedAt: now }) },
+      updateMask: { fieldPaths: ["sendLeaseUntil", "updatedAt"] },
+      currentDocument: { updateTime: doc.updateTime },
+    }]);
+  } catch (e) {
+    return null; // another run claimed it first
+  }
+  const tpl = normalizeTemplate(nl);
+  if (!tpl) {
+    await fs.patch("newsletters/" + id, { sendLeaseUntil: now + 60 * 60 * 1000, sendNote: "Paused: the newsletter content is invalid.", updatedAt: now });
+    return null;
+  }
+  let audience;
+  try {
+    audience = await newsletterAudience(fs);
+  } catch (e) {
+    return null; // the lease runs out and the next cron tries again
+  }
+  const stats = { sent: Number(nl.stats && nl.stats.sent) || 0, failed: Number(nl.stats && nl.stats.failed) || 0 };
+  return await runNewsletter(env, fs, id, tpl, audience, {
+    cursor: nl.sendCursor, stats: stats, errors: Array.isArray(nl.sendErrors) ? nl.sendErrors.slice(0, 10) : [],
+    leaseUntil: leaseUntil, first: false,
+  });
+}
+
+/** One run: up to NEWSLETTER_PER_RUN subscribers after the cursor, then save progress. */
+async function runNewsletter(env, fs, id, tpl, audience, state) {
+  const path = "newsletters/" + id;
+  const stats = state.stats;
+  const errors = state.errors;
+  let cursor = state.cursor;
+  const rest = audience.slice()
+    .sort(function (a, b) { return a.uid < b.uid ? -1 : a.uid > b.uid ? 1 : 0; })
+    .filter(function (c) { return c.uid > cursor; });
+  const total = stats.sent + stats.failed + rest.length;
+
+  const finish = async function (note, pauseUntil) {
+    const at = Date.now();
+    const left = rest.filter(function (c) { return c.uid > cursor; }).length;
+    if (stats.sent === 0 && stats.failed > 0 && (left === 0 || state.first)) {
+      // Nothing went out at all: back to draft so it can be fixed and sent again.
+      await fs.patch(path, {
+        status: "draft", sendCursor: null, sendLeaseUntil: 0, recipients: total, stats: stats, sendErrors: errors,
+        sendNote: note || "Nothing was sent.", lastFailedAt: at, updatedAt: at,
+      });
+      return { ok: false, status: "draft", sent: 0, failed: stats.failed, total: total, recipients: total, stats: stats, errors: errors };
+    }
+    if (left === 0) {
+      await fs.patch(path, {
+        status: "sent", sentAt: at, sendLeaseUntil: 0, sendCursor: cursor, recipients: total, stats: stats,
+        sendErrors: errors, sendNote: "", updatedAt: at,
+      });
+      return { ok: true, status: "sent", sent: stats.sent, failed: stats.failed, total: total, recipients: total, stats: stats, errors: errors };
+    }
+    await fs.patch(path, {
+      status: "sending", sendLeaseUntil: pauseUntil || 0, sendCursor: cursor, recipients: total, stats: stats,
+      sendErrors: errors, sendNote: note || "", updatedAt: at,
+    });
+    return {
+      ok: true, status: "sending", sent: stats.sent, failed: stats.failed, total: total, recipients: total,
+      stats: stats, errors: errors, note: note || "",
+    };
+  };
+
+  if (!rest.length) return await finish("");
+
+  // How many this run may send: the per-run cap and what the limits still allow.
+  let allow;
+  try {
+    allow = await emailAllowance(env, fs);
+  } catch (e) {
+    const at = Date.now();
+    await fs.patch(path, state.first
+      ? { status: "draft", sendCursor: null, sendLeaseUntil: 0, updatedAt: at }
+      : { sendLeaseUntil: 0, updatedAt: at }).catch(function () {});
+    throw httpError(503, "Could not read the email counters. Nothing was sent.");
+  }
+  const size = Math.min(newsletterPerRun(env), rest.length, allow.dayLeft, allow.monthLeft);
+  if (size <= 0) {
+    const monthly = allow.monthLeft <= 0;
+    const note = monthly
+      ? "Paused: the monthly email limit (" + allow.limits.monthly + ") is used up. The rest go out next month."
+      : "Paused: today's email limit (" + allow.limits.daily + ") is used up. The rest go out tomorrow.";
+    return await finish(note, monthly ? nextSastMonth() : nextSastDay());
+  }
+
+  let ticket;
+  try {
+    ticket = await reserveEmails(env, size);
+  } catch (e) {
+    if (e.code !== "EMAIL_LIMIT") {
+      // Counter unavailable: fail closed, nothing is sent.
+      const at = Date.now();
+      await fs.patch(path, state.first
+        ? { status: "draft", sendCursor: null, sendLeaseUntil: 0, sendNote: e.message, updatedAt: at }
+        : { sendLeaseUntil: at + 10 * 60 * 1000, sendNote: "Paused: " + e.message, updatedAt: at }).catch(function () {});
+      throw e;
+    }
+    return await finish("Paused: " + e.message, e.kind === "daily" ? nextSastDay() : nextSastMonth());
+  }
+
   const brand = await emailBrand(fs);
-  const stats = { sent: 0, failed: 0, batches: 0 };
-  const errors = [];
-  for (let i = 0; i < audience.length; i += NEWSLETTER_BATCH) {
-    const chunk = audience.slice(i, i + NEWSLETTER_BATCH);
-    const emails = [];
-    for (const c of chunk) {
+  const chunk = rest.slice(0, size);
+  const started = Date.now();
+  let streak = 0;
+  let stopNote = "";
+  let pauseUntil = 0;
+  for (let i = 0; i < chunk.length; i++) {
+    // Never run past the lease: another run may take over once it ends.
+    if (Date.now() > state.leaseUntil - 20000) break;
+    const due = started + i * NEWSLETTER_GAP_MS - Date.now();
+    if (due > 0) await sleep(due);
+    const c = chunk[i];
+    try {
       const unsub = SITE_URL + UNSUBSCRIBE_PATH + "?t=" + (await unsubscribeToken(env, c.uid));
       const name = c.name || "there";
       const r = renderEmail(tpl, Object.assign(baseVars(SITE_URL), {
         customer: { name: name, firstName: name.split(/\s+/)[0], email: c.email },
       }), { brand: brand, unsubscribeUrl: unsub });
-      emails.push({
-        from: FROM_HELLO, to: [c.email], reply_to: "hello@kauafragrances.co.za",
+      await sendEmail(env, {
+        from: FROM_HELLO, to: c.email, replyTo: "hello@kauafragrances.co.za",
         subject: r.subject, html: r.html, text: r.text,
         headers: { "List-Unsubscribe": "<" + unsub + ">", "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" },
-      });
-    }
-    if (i > 0) await sleep(600); // Resend's default limit is 2 requests per second
-    try {
-      await sendEmailBatch(env, emails);
-      stats.sent += chunk.length;
+      }, ticket);
+      stats.sent++;
+      streak = 0;
     } catch (e) {
-      stats.failed += chunk.length;
-      if (errors.length < 10) errors.push(String((e && e.message) || e).slice(0, 200));
+      stats.failed++;
+      streak++;
+      const m = String((e && e.message) || e).slice(0, 200);
+      if (errors.length < 10 && errors.indexOf(m) < 0) errors.push(m);
+      if (e && e.code === "EMAIL_LIMIT") {
+        cursor = c.uid;
+        stopNote = "Paused: " + e.message;
+        pauseUntil = e.kind === "daily" ? nextSastDay() : nextSastMonth();
+        break;
+      }
     }
-    stats.batches++;
+    cursor = c.uid;
+    if (streak >= NEWSLETTER_FAIL_STREAK) {
+      stopNote = "Paused after " + streak + " failed emails in a row (" + errors[errors.length - 1] + "). Retrying in 30 minutes.";
+      pauseUntil = Date.now() + 30 * 60 * 1000;
+      break;
+    }
+    if ((i + 1) % NEWSLETTER_SAVE_EVERY === 0 && i < chunk.length - 1) {
+      try {
+        await fs.patch(path, { sendCursor: cursor, stats: stats, sendErrors: errors, updatedAt: Date.now() });
+      } catch (e) {
+        break; // progress can't be saved: stop rather than risk sending twice
+      }
+    }
   }
-
-  const done = Date.now();
-  const ok = stats.sent > 0;
-  await fs.patch("newsletters/" + id, ok
-    ? { status: "sent", sentAt: done, recipients: audience.length, stats: stats, sendErrors: errors, updatedAt: done }
-    : { status: "draft", recipients: audience.length, stats: stats, sendErrors: errors, lastFailedAt: done, updatedAt: done });
-  return { ok: ok, recipients: audience.length, stats: stats, errors: errors };
+  return await finish(stopNote, pauseUntil);
 }
 
-/** POST /api/newsletter/send { newsletterId } — admin only. */
+/** POST /api/newsletter/send { newsletterId } — admin only. Sends the first run; the cron sends the rest. */
 async function handleNewsletterSend(request, env) {
-  if (!env.RESEND_API_KEY || !env.FIREBASE_SERVICE_ACCOUNT) return json({ error: "Email not configured" }, 503);
+  if (!emailConfigured(env) || !env.FIREBASE_SERVICE_ACCOUNT) return json({ error: "Email not configured" }, 503);
   if (!(await adminAuthorized(request, env))) return json({ error: "Forbidden" }, 403);
   if (!env.NEWSLETTER_SECRET) {
     return json({ error: "Newsletters aren't set up yet: add the NEWSLETTER_SECRET Worker secret." }, 503);
@@ -2935,26 +3287,45 @@ async function handleNewsletterSend(request, env) {
   const id = String(body.newsletterId || "");
   if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) return json({ error: "Bad newsletter id" }, 400);
   try {
-    const r = await sendNewsletter(env, id, false);
-    return json(r, r.ok ? 200 : 502);
+    const r = await startNewsletter(env, id, false);
+    if (r.status === "draft") return json(Object.assign({}, r, { error: (r.errors && r.errors[0]) || "Nothing was sent." }), 502);
+    return json(r, 200);
   } catch (e) {
     return json({ error: e && e.status ? e.message : "Could not send the newsletter." }, (e && e.status) || 500);
   }
 }
 
-/** Cron: send newsletters whose scheduled time has passed. */
+/**
+ * Cron: one newsletter run per invocation — continue a "sending" newsletter
+ * whose lease has expired, else start one whose scheduled time has passed.
+ */
 async function sendDueNewsletters(env) {
-  if (!env.FIREBASE_SERVICE_ACCOUNT || !env.RESEND_API_KEY || !env.NEWSLETTER_SECRET) return;
+  if (!env.FIREBASE_SERVICE_ACCOUNT || !emailConfigured(env) || !env.NEWSLETTER_SECRET) return;
+  const fs = new Firestore(env);
+  let sending = [];
+  try {
+    sending = await fs.query("newsletters", "status", "EQUAL", "sending", 10);
+  } catch (e) {
+    return;
+  }
+  for (const nl of sending) {
+    if ((Number(nl.sendLeaseUntil) || 0) > Date.now() || typeof nl.sendCursor !== "string") continue;
+    try {
+      if (await continueNewsletter(env, fs, nl.id)) return;
+    } catch (e) { /* recorded on the doc; tried again next time */ }
+  }
   let rows = [];
   try {
-    rows = await new Firestore(env).query("newsletters", "status", "EQUAL", "scheduled", 20);
+    rows = await fs.query("newsletters", "status", "EQUAL", "scheduled", 20);
   } catch (e) {
     return;
   }
   for (const nl of rows) {
     const at = Number(nl.scheduledAt) || 0;
     if (!at || at > Date.now()) continue;
-    try { await sendNewsletter(env, nl.id, true); } catch (e) { /* recorded on the doc / already claimed */ }
+    try {
+      if (await startNewsletter(env, nl.id, true)) return;
+    } catch (e) { /* recorded on the doc / already claimed */ }
   }
 }
 
@@ -3069,7 +3440,7 @@ function cors(res, request) {
   const o = request.headers.get('Origin');
   if (o) {
     res.headers.set('Access-Control-Allow-Origin', o);
-    res.headers.set('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Admin-Key');
     res.headers.set('Vary', 'Origin');
   }
