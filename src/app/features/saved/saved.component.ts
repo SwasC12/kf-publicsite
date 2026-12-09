@@ -5,7 +5,8 @@ import { CartService } from '@core/services/cart.service';
 import { SeoService } from '@core/services/seo.service';
 import { IconComponent } from '@shared/components/icon/icon.component';
 import { Product, effectivePrice, isOnSale } from '@core/models';
-import { formatPrice, productImage, imageSrcset, CARD_WIDTHS, CARD_SIZES, sizeOptions, sizeOnSale, sizeAvailable, fromPrice } from '@core/utils';
+import { SettingsService } from '@core/services/settings.service';
+import { formatPrice, productImage, imageSrcset, CARD_WIDTHS, CARD_SIZES, sizeOptions, sizeOnSale, sizeAvailable, fromPrice, displayName, inspiredByOf } from '@core/utils';
 
 @Component({
   selector: 'app-saved',
@@ -17,7 +18,15 @@ import { formatPrice, productImage, imageSrcset, CARD_WIDTHS, CARD_SIZES, sizeOp
 export class SavedComponent {
   readonly fav = inject(FavoritesService);
   readonly cart = inject(CartService);
+  readonly settings = inject(SettingsService);
   constructor() { inject(SeoService).page('Saved'); }
+  title = displayName;
+  inspired = inspiredByOf;
+  waCard(p: Product): string {
+    const opts = sizeOptions(p);
+    const size = (opts.find((o) => sizeAvailable(o.size)) ?? opts[0])?.size.size;
+    return this.settings.waOrderLink(displayName(p), size && size !== 'Default' ? size : undefined);
+  }
   price = formatPrice;
   eff = effectivePrice;
   onSale = isOnSale;

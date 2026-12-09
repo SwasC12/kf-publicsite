@@ -45,4 +45,7 @@ export class CartComponent {
   }
   thumb = thumbImage;
   imgErr(ev: Event): void { (ev.target as HTMLImageElement).style.visibility = 'hidden'; }
+
+  /** Store closed: the whole cart as a WhatsApp order message ('' without a store number). */
+  readonly waCart = computed(() => this.settings.waCartLink(this.cart.items()));
 }

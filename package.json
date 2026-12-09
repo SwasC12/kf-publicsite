@@ -7,10 +7,13 @@
     "build": "ng build",
     "watch": "ng build --watch --configuration development",
     "test": "ng test",
-    "test:worker": "node worker/place-order.test.mjs",
+    "test:worker": "node worker/place-order.test.mjs && node worker/email.test.mjs",
     "test:engine": "node shared/promotions/test/engine.test.mjs",
     "sync-engine": "node scripts/sync-engine.mjs",
-    "check-engine": "node scripts/sync-engine.mjs --check"
+    "check-engine": "node scripts/sync-engine.mjs --check",
+    "test:email": "node worker/email.test.mjs",
+    "sync-email": "node scripts/sync-email.mjs",
+    "check-email": "node scripts/sync-email.mjs --check"
   },
   "private": true,
   "dependencies": {

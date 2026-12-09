@@ -12,7 +12,8 @@ import { ReviewsService } from '@core/services/reviews.service';
 import { IconComponent } from '@shared/components/icon/icon.component';
 import { ContentService } from '@core/services/content.service';
 import { Product, ProductSizeKey, effectivePrice, isOnSale } from '@core/models';
-import { formatPrice, optimizedImage, imageSrcset, thumbImage, CARD_WIDTHS, CARD_SIZES, placeholderFor, isCustomImage, productImage, sizeOptions, sizeEffectivePrice, sizeOnSale, sizeAvailable, fromPrice } from '@core/utils';
+import { SettingsService } from '@core/services/settings.service';
+import { formatPrice, optimizedImage, imageSrcset, thumbImage, CARD_WIDTHS, CARD_SIZES, placeholderFor, isCustomImage, productImage, sizeOptions, sizeEffectivePrice, sizeOnSale, sizeAvailable, fromPrice, displayName, inspiredByOf } from '@core/utils';
 
 @Component({
   selector: 'app-product',
@@ -27,6 +28,26 @@ export class ProductComponent {
   private cart = inject(CartService);
   private content = inject(ContentService);
   private route = inject(ActivatedRoute);
+  readonly settings = inject(SettingsService);
+
+  title = displayName;
+  inspired = inspiredByOf;
+
+  /** Gender + category chips, never the same word twice (e.g. "Men" / "men"). */
+  tags(p: Product): string[] {
+    const out: string[] = [];
+    for (const t of [p.gender, p.category]) {
+      const v = String(t || '').trim();
+      if (v && !out.some((x) => x.toLowerCase() === v.toLowerCase())) out.push(v);
+    }
+    return out;
+  }
+
+  /** "Hi, I'd like to order <name> (<size>)" on WhatsApp ('' without a store number). */
+  waOrder(p: Product): string {
+    const size = this.selectedSize()?.size;
+    return this.settings.waOrderLink(displayName(p), size && size !== 'Default' ? size : undefined);
+  }
 
   private id = toSignal(this.route.paramMap, { requireSync: true });
   readonly qty = signal(1);
@@ -55,6 +76,13 @@ export class ProductComponent {
   readonly revRating = signal(5);
   readonly reviewSending = signal(false);
   readonly reviewSent = signal(false);
+  /** The review form stays folded behind "Write a review" until asked for. */
+  readonly reviewOpen = signal(false);
+  private lastId = '';
+  openReview(): void {
+    this.reviewOpen.set(true);
+    setTimeout(() => document.querySelector<HTMLElement>('#review-form .star-btn[aria-checked="true"]')?.focus(), 0);
+  }
 
   readonly related = computed<Product[]>(() => {
     const p = this.product();
@@ -71,6 +99,7 @@ export class ProductComponent {
       if (p) {
         this.seo.product(p);
         this.reviewsSvc.watch(p.id);
+        if (p.id !== this.lastId) { this.lastId = p.id; this.reviewOpen.set(false); }
         const opts = sizeOptions(p);
         if (!opts.some((o) => o.key === this.selectedSizeKey())) {
           // Start on the first size that can actually be bought.
@@ -95,7 +124,10 @@ export class ProductComponent {
   private readonly actionsVisible = signal(true);
   readonly showBar = computed(() => {
     const sz = this.selectedSize();
-    return !!this.product() && !!sz && sizeAvailable(sz) && !this.actionsVisible();
+    const p = this.product();
+    if (!p || !sz || !sizeAvailable(sz) || this.actionsVisible()) return false;
+    // Closed store: the bar offers WhatsApp instead, so only when there is a number.
+    return this.settings.storeOpen() || !!this.waOrder(p);
   });
 
   scrollToReviews(): void {

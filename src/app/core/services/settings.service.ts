@@ -1,9 +1,9 @@
-import { Injectable, inject, signal } from '@angular/core';
+import { Injectable, computed, inject, signal } from '@angular/core';
 import { Router } from '@angular/router';
 import { doc, getDoc } from 'firebase/firestore/lite';
 import { REFRESH_AFTER_MS, getDb, markFirstData, onRefreshHint, readCache, writeCache } from '@core/firebase/firebase';
-import { StoreSettings } from '@core/models';
-import { setPlaceholderOverrides } from '@core/utils';
+import { CartItem, StoreSettings } from '@core/models';
+import { setPlaceholderOverrides, whatsappLink, whatsappOrderText } from '@core/utils';
 
 const DEFAULTS: StoreSettings = {
   storeOpen: true,
@@ -17,6 +17,21 @@ const DEFAULTS: StoreSettings = {
 @Injectable({ providedIn: 'root' })
 export class SettingsService {
   readonly settings = signal<StoreSettings>(DEFAULTS);
+  /** Online ordering is on (the admin's open/closed switch). */
+  readonly storeOpen = computed(() => this.settings().storeOpen !== false);
+  /** Store WhatsApp chat link without a message ('' when no number is set). */
+  readonly whatsappUrl = computed(() => whatsappLink(this.settings().whatsappNumber));
+
+  /** wa.me link with a prefilled message ('' when no number is set). */
+  waLink(text?: string): string { return whatsappLink(this.settings().whatsappNumber, text); }
+  /** wa.me link: "Hi, I'd like to order <name> (<size>)". */
+  waOrderLink(name: string, size?: string): string { return this.waLink(whatsappOrderText(name, size)); }
+  /** "Hi, I'd like to order: …" with one line per cart item. */
+  waCartLink(items: CartItem[]): string {
+    if (!items.length) return this.whatsappUrl();
+    const lines = items.map((i) => '- ' + i.qty + ' × ' + i.name + (i.size ? ' (' + i.size + ')' : ''));
+    return this.waLink("Hi, I'd like to order:\n" + lines.join('\n'));
+  }
 
   private loadedAt = 0;
   private inFlight = false;

@@ -10,7 +10,9 @@
             </label>
           }
           <label class="field"><span class="label-text">Email</span>
-            <input type="email" name="e" [(ngModel)]="email" required autocomplete="email" inputmode="email" autocapitalize="off" spellcheck="false" />
+            <input type="email" name="e" [(ngModel)]="email" required autocomplete="email" inputmode="email" autocapitalize="off" spellcheck="false"
+                   (blur)="emailTouched.set(true)" [attr.aria-invalid]="!!emailError()" aria-describedby="acc-email-err" />
+            @if (emailError(); as e) { <span class="field-error" id="acc-email-err">{{ e }}</span> }
           </label>
           <label class="field"><span class="label-text">Password</span>
             <span class="pw-field">
@@ -23,6 +25,12 @@
           </label>
           @if (mode() === 'in') {
             <button type="button" class="linkbtn forgot" (click)="forgot()" [disabled]="auth.busy()">Forgot password?</button>
+          } @else {
+            <label class="check-row">
+              <input type="checkbox" name="nl" [(ngModel)]="newsletter" />
+              <span>Send me news &amp; offers (unsubscribe anytime)</span>
+            </label>
+            <p class="field-hint">We'll email you a link to verify your address — you'll need it to place an order.</p>
           }
           <div aria-live="polite">
             @if (resetSent()) { <p class="field-ok">If that email has an account, a reset link is on its way.</p> }
@@ -50,8 +58,11 @@
 
         @if (auth.user() && !auth.user()?.emailVerified) {
           <div class="alert verify-email">
-            <p><strong>Verify your email.</strong> Orders you placed as a guest are linked to this account once your address is confirmed.</p>
-            @if (verifySent()) { <p class="field-ok">Verification email sent — check your inbox.</p> }
+            <p><strong>Verify your email to start ordering.</strong> We sent a link to {{ auth.user()?.email }} — open it,
+              then tap "I've verified". Earlier orders with this email are linked to your account once it's confirmed.</p>
+            @if (verifySent()) { <p class="field-ok">Verification email sent — check your inbox (and spam folder).</p> }
+            @if (verifyPending()) { <p class="field-error">Not verified yet — open the link in the email, then try again.</p> }
+            @if (auth.error()) { <p class="field-error">{{ auth.error() }}</p> }
             <div class="verify-actions">
               <button type="button" class="btn" (click)="verifyEmail()" [disabled]="auth.busy()">Resend verification email</button>
               <button type="button" class="linkbtn" (click)="refreshVerify()">I've verified</button>
@@ -145,6 +156,19 @@
             @if (!sameAsBilling) {
               <ng-container *ngTemplateOutlet="addr; context: { $implicit: delivery, k: 'd' }" />
             }
+
+            <h3 class="sub-title">Email preferences</h3>
+            <!-- Saved straight away (separate from "Save details"). -->
+            <label class="check-row">
+              <input type="checkbox" [checked]="cust.profile()?.newsletter === true" (change)="toggleNewsletter($event)"
+                     [disabled]="nlSaving()" aria-describedby="nl-status" />
+              <span>Send me news &amp; offers (unsubscribe anytime)</span>
+            </label>
+            <p class="field-hint" id="nl-status" aria-live="polite">
+              @if (nlSaved()) { <span class="field-ok"><app-icon name="check" [size]="14" /> Preference saved</span> }
+              @else if (nlFailed()) { <span class="field-error">Couldn't save that — please try again.</span> }
+              @else { Order emails (receipts, delivery updates) are always sent. }
+            </p>
 
             <div class="form-actions" aria-live="polite">
               <button type="submit" class="btn primary" [disabled]="cust.saving()">{{ cust.saving() ? 'Saving…' : 'Save details' }}</button>

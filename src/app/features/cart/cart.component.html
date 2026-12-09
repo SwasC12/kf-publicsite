@@ -8,6 +8,18 @@
       </div>
     }
 
+    @if (!settings.storeOpen()) {
+      <div class="closed-note" role="status">
+        <strong>We're not taking online orders right now.</strong>
+        <span>{{ settings.settings().storeClosedMessage || "You can still order with us on WhatsApp — we'll confirm stock and payment there." }}</span>
+        @if (waCart(); as wa) {
+          <a class="btn wa-btn" [href]="wa" target="_blank" rel="noopener">
+            <app-icon name="whatsapp" [size]="18" /> {{ cart.items().length ? 'Send this order on WhatsApp' : 'Order on WhatsApp' }}
+          </a>
+        }
+      </div>
+    }
+
     @if (cart.items().length === 0) {
       <div class="empty-state">
         <app-icon name="bag" [size]="36" />
@@ -62,9 +74,17 @@
           } @else if (threshold()) {
             <p class="ship-hint ok"><app-icon name="check" [size]="14" /> You've unlocked free delivery.</p>
           }
-          <a class="btn primary big" routerLink="/checkout">
-            Checkout <app-icon name="arrow-right" [size]="18" />
-          </a>
+          @if (settings.storeOpen()) {
+            <a class="btn primary big" routerLink="/checkout">
+              Checkout <app-icon name="arrow-right" [size]="18" />
+            </a>
+          } @else if (waCart()) {
+            <a class="btn big wa-btn" [href]="waCart()" target="_blank" rel="noopener">
+              <app-icon name="whatsapp" [size]="18" /> Order on WhatsApp
+            </a>
+          } @else {
+            <p class="ship-hint">Online ordering is paused — please check back soon.</p>
+          }
           <a class="continue" routerLink="/">Continue shopping</a>
           <ul class="trust-row">
             <li>Secure card checkout</li>

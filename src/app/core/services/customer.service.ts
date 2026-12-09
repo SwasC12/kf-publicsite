@@ -32,16 +32,20 @@ export class CustomerService {
   }
 
   private async loadProfile(uid: string, email: string, name: string): Promise<void> {
+    const base: CustomerProfile = { uid, name, email, phone: '', billing: emptyAddress(), delivery: emptyAddress(), updatedAt: 0 };
     try {
       const snap = await getDoc(doc(getDb(), 'customers', uid));
-      if (snap.exists()) {
-        this.profile.set({ uid, ...(snap.data() as Omit<CustomerProfile, 'uid'>) });
-      } else {
-        this.profile.set({ uid, name, email, phone: '', billing: emptyAddress(), delivery: emptyAddress(), updatedAt: 0 });
-      }
+      // Defaults first: a profile may hold only the newsletter choice so far.
+      const stored = snap.exists() ? (snap.data() as Partial<CustomerProfile>) : {};
+      this.profile.set({ ...base, ...stored, uid, ...this.newsletterFor(uid) });
     } catch {
-      this.profile.set({ uid, name, email, phone: '', billing: emptyAddress(), delivery: emptyAddress(), updatedAt: 0 });
+      this.profile.set({ ...base, ...this.newsletterFor(uid) });
     }
+  }
+
+  private newsletterFor(uid: string): Partial<CustomerProfile> {
+    const n = this.lastNewsletter;
+    return n && n.uid === uid ? { newsletter: n.newsletter, newsletterAt: n.newsletterAt } : {};
   }
 
   /**
@@ -85,13 +89,38 @@ export class CustomerService {
         delivery: data.delivery,
         updatedAt: Date.now(),
       };
-      await setDoc(doc(getDb(), 'customers', u.uid), payload);
-      this.profile.set(payload);
+      // Merge so the newsletter choice (and its timestamp) is kept.
+      await setDoc(doc(getDb(), 'customers', u.uid), payload, { merge: true });
+      const cur = this.profile();
+      this.profile.set({ ...payload, newsletter: cur?.newsletter, newsletterAt: cur?.newsletterAt });
       return true;
     } catch {
       return false;
     } finally {
       this.saving.set(false);
+    }
+  }
+
+  /**
+   * Records the newsletter opt-in/out on customers/{uid} with the time of the
+   * choice (POPIA consent record). `uid` defaults to the signed-in user (pass it
+   * right after sign-up, before the auth signal has caught up).
+   */
+  /** The last choice written this session (a profile read in flight may predate it). */
+  private lastNewsletter: { uid: string; newsletter: boolean; newsletterAt: number } | null = null;
+
+  async setNewsletter(optIn: boolean, uid?: string): Promise<boolean> {
+    const id = uid || this.auth.user()?.uid;
+    if (!id) return false;
+    const now = Date.now();
+    try {
+      await setDoc(doc(getDb(), 'customers', id), { uid: id, newsletter: optIn, newsletterAt: now }, { merge: true });
+      this.lastNewsletter = { uid: id, newsletter: optIn, newsletterAt: now };
+      const cur = this.profile();
+      if (cur && cur.uid === id) this.profile.set({ ...cur, newsletter: optIn, newsletterAt: now });
+      return true;
+    } catch {
+      return false;
     }
   }
 }

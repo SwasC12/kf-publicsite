@@ -22,8 +22,8 @@
               </span>
             </a>
             <div class="card-body">
-              @if (p.inspiredBy) { <span class="p-inspired">Smells like {{ p.inspiredBy }}</span> }
-              <a class="p-name" [routerLink]="['/product', p.id]">{{ p.name }}</a>
+              <span class="p-inspired">Inspired by {{ inspired(p) }}</span>
+              <a class="p-name" [routerLink]="['/product', p.id]">{{ title(p) }}</a>
               <div class="p-foot">
                 <span class="p-price">
                   @if (hasSizes(p)) { <span class="from">From</span> }
@@ -32,6 +32,13 @@
                 </span>
                 @if (!anyAvailable(p)) {
                   <a class="add-btn ghost" [routerLink]="['/product', p.id]">Notify me</a>
+                } @else if (!settings.storeOpen()) {
+                  @if (waCard(p); as wa) {
+                    <a class="add-btn wa" [href]="wa" target="_blank" rel="noopener"
+                       [attr.aria-label]="'Order ' + title(p) + ' on WhatsApp'">Order on WhatsApp</a>
+                  } @else {
+                    <a class="add-btn ghost" [routerLink]="['/product', p.id]">View</a>
+                  }
                 } @else if (hasSizes(p)) {
                   <a class="add-btn" [routerLink]="['/product', p.id]">Choose size</a>
                 } @else {

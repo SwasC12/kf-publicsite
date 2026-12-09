@@ -1,4 +1,4 @@
-import { Component, ElementRef, effect, inject, signal, viewChild } from '@angular/core';
+import { Component, ElementRef, NgZone, effect, inject, signal, viewChild } from '@angular/core';
 import { RouterOutlet, RouterLink, RouterLinkActive } from '@angular/router';
 import { CartService } from '@core/services/cart.service';
 import { ContentService } from '@core/services/content.service';
@@ -49,6 +49,31 @@ export class AppComponent {
     effect(() => {
       document.body.style.overflow = this.menuOpen() ? 'hidden' : '';
     });
+    this.watchScrollForFab();
+  }
+
+  /** WhatsApp button: tucked away while scrolling down (reading), back on scroll up. */
+  readonly fabHidden = signal(false);
+  private watchScrollForFab(): void {
+    const zone = inject(NgZone);
+    let lastY = window.scrollY;
+    let queued = false;
+    zone.runOutsideAngular(() => {
+      window.addEventListener('scroll', () => {
+        if (queued) return;
+        queued = true;
+        requestAnimationFrame(() => {
+          queued = false;
+          const y = window.scrollY;
+          const dy = y - lastY;
+          if (Math.abs(dy) < 8) return;
+          lastY = y;
+          // Near the top it always shows; going down past the fold hides it.
+          const hide = dy > 0 && y > 160;
+          if (hide !== this.fabHidden()) zone.run(() => this.fabHidden.set(hide));
+        });
+      }, { passive: true });
+    });
   }
 
   openMenu(): void {
@@ -91,5 +116,4 @@ export class AppComponent {
     this.canInstall.set(false);
   }
 
-  whatsapp(): string { return this.settings.settings().whatsappNumber || ''; }
 }

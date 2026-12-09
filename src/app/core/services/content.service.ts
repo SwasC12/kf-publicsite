@@ -9,6 +9,9 @@ export class ContentService {
   // Last-known banners/hero from a previous visit, so the banner image starts
   // downloading immediately instead of after the Firestore round trip.
   readonly content = signal<SiteContent>(readCache<SiteContent>('home') ?? {});
+  /** True once there is something to show (cached or fetched), so the shop can
+   *  choose between the banner carousel and the text hero without flashing both. */
+  readonly ready = signal(readCache<SiteContent>('home') != null);
 
   readonly activeBanners = computed<Banner[]>(() => (this.content().banners ?? []).filter((b) => b.active));
 
@@ -37,6 +40,7 @@ export class ContentService {
       /* ignore — falls back to sensible defaults in the template */
     } finally {
       this.inFlight = false;
+      this.ready.set(true);
       markFirstData();
     }
   }

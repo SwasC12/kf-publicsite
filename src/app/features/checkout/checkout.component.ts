@@ -41,7 +41,33 @@ export class CheckoutComponent {
   readonly submitted = signal(false);
   readonly redirecting = signal(false);
   termsAccepted = false;
+  /** Marketing opt-in — unticked by default (POPIA). */
+  newsletter = false;
   readonly provinces = SA_PROVINCES;
+
+  /** Orders are placed with the signed-in account's (verified) email. */
+  readonly accountEmail = computed(() => this.auth.user()?.email ?? '');
+  /** Store closed: send the cart as a WhatsApp message instead. */
+  readonly waCart = computed(() => this.settings.waCartLink(this.cart.items()));
+
+  // ---- Email verification step ----
+  readonly verifySent = signal(false);
+  readonly verifyPending = signal(false);
+  readonly checking = signal(false);
+  async resendVerification(): Promise<void> {
+    this.verifyPending.set(false);
+    if (await this.auth.sendVerificationEmail()) this.verifySent.set(true);
+  }
+  async checkVerified(): Promise<void> {
+    this.checking.set(true);
+    this.verifyPending.set(false);
+    try {
+      await this.auth.reloadUser();
+      if (!this.auth.user()?.emailVerified) this.verifyPending.set(true);
+    } finally {
+      this.checking.set(false);
+    }
+  }
 
   readonly threshold = computed(() => this.settings.settings().freeDeliveryThreshold ?? null);
   /** Server quote (one discount per sale, gifts, hints) — null when it failed: plain prices then. */
@@ -99,7 +125,6 @@ export class CheckoutComponent {
       const p = this.cust.profile();
       if (p) {
         if (!this.name) this.name = p.name;
-        if (!this.email) this.email = p.email;
         if (!this.phone) this.phone = p.phone;
         if (!this.delivery.line1 && p.delivery.line1) this.delivery = { ...p.delivery };
       }
@@ -116,7 +141,7 @@ export class CheckoutComponent {
     if (!this.submitted() && !this.touched().has(f)) return null;
     switch (f) {
       case 'name': return this.name.trim() ? null : 'Please enter your full name.';
-      case 'email': return isValidEmail(this.email) ? null : 'Please enter a valid email address.';
+      case 'email': return isValidEmail(this.accountEmail()) ? null : 'Your account has no valid email address.';
       case 'phone': return isValidPhone(this.phone) ? null : 'Enter a valid SA number, e.g. 082 123 4567.';
       case 'line1':
         return this.method() === 'collection' || this.delivery.line1.trim() ? null : 'Please enter your street address.';
@@ -147,8 +172,8 @@ export class CheckoutComponent {
   }
 
   valid(): boolean {
-    const base = this.auth.isLoggedIn() && this.hasAccountAddresses()
-      && !!this.name.trim() && isValidEmail(this.email) && isValidPhone(this.phone) && this.termsAccepted;
+    const base = this.auth.isLoggedIn() && !!this.auth.user()?.emailVerified && this.hasAccountAddresses()
+      && !!this.name.trim() && isValidEmail(this.accountEmail()) && isValidPhone(this.phone) && this.termsAccepted;
     if (this.method() === 'collection') return base;
     return base && !!this.delivery.line1.trim() && !!this.delivery.city.trim();
   }
@@ -165,8 +190,12 @@ export class CheckoutComponent {
       }, 0);
       return;
     }
+    // Record the marketing opt-in before leaving for Yoco (never blocks the order).
+    if (this.newsletter && this.cust.profile()?.newsletter !== true) {
+      await this.cust.setNewsletter(true);
+    }
     const order = await this.orders.place(
-      { name: this.name.trim(), email: this.email.trim(), phone: this.phone.trim(), note: this.note.trim() || undefined },
+      { name: this.name.trim(), email: this.accountEmail().trim(), phone: this.phone.trim(), note: this.note.trim() || undefined },
       this.delivery,
       this.cart.items(),
       this.auth.user()?.uid ?? null,

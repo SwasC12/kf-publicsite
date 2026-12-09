@@ -213,7 +213,13 @@ globalThis.fetch = async function (input, opts) {
   }
   if (url.includes('identitytoolkit.googleapis.com')) {
     const reqBody = String(opts && opts.body ? opts.body : '');
-    if (reqBody.includes('good-token')) return json({ users: [{ localId: 'uid1', email: 'admin@example.com' }] });
+    if (reqBody.includes('good-token')) return json({ users: [{ localId: 'uid1', email: 'admin@example.com', emailVerified: true }] });
+    // Customer tokens made by custAuth(): "cust|<uid>|<email>|<1 verified / 0 not>".
+    const tok = String(JSON.parse(reqBody || '{}').idToken || '');
+    if (tok.startsWith('cust|')) {
+      const [, uid, email, verified] = tok.split('|');
+      return json({ users: [{ localId: uid, email, emailVerified: verified === '1' }] });
+    }
     return json({ error: { message: 'INVALID_ID_TOKEN' } }, 400);
   }
   if (url.includes('api.resend.com')) return json({ id: 'email-1' });
@@ -228,6 +234,11 @@ const env = {
   FIREBASE_API_KEY: 'web-key',
   YOCO_SECRET_KEY: 'sk_test_x',
 };
+
+/** Authorization header for a signed-in customer (verified unless said otherwise). */
+function custAuth(email, uid, verified = true) {
+  return { Authorization: 'Bearer ' + ['cust', uid || 'u-' + String(email).toLowerCase(), email, verified ? '1' : '0'].join('|') };
+}
 
 function request(path, body, headers = {}) {
   return new Request('https://kauafragrances.co.za' + path, {
@@ -252,7 +263,7 @@ let res = await worker.fetch(request('/api/place-order', {
   items: [{ productId: 'p1', qty: 2, price: 1 }],
   discountCode: 'save10',
   total: 1,
-}), env);
+}, custAuth('buyer@example.com')), env);
 let data = await res.json();
 check('happy path status 200', res.status === 200, data);
 check('server recomputes total 240', data.order && data.order.total === 240, data.order && data.order.total);
@@ -273,7 +284,7 @@ res = await worker.fetch(request('/api/place-order', {
   delivery: { line1: '1 Main St', city: 'Cape Town' },
   deliveryMethod: 'delivery',
   items: [{ productId: 'p3', sizeKey: 'size50', qty: 2, price: 1 }],
-}), env);
+}, custAuth('buyer@example.com')), env);
 data = await res.json();
 check('sized order 200', res.status === 200, data);
 check('sized total 360', data.order && data.order.total === 360, data.order && data.order.total);
@@ -289,7 +300,7 @@ res = await worker.fetch(request('/api/place-order', {
   delivery: { line1: '1 Main St', city: 'Cape Town' },
   deliveryMethod: 'delivery',
   items: [{ productId: 'p3', sizeKey: 'size100', qty: 2 }],
-}), env);
+}, custAuth('buyer@example.com')), env);
 data = await res.json();
 check('size stock rejection 400', res.status === 400 && /Only 1/.test(data.error || ''), data);
 
@@ -299,7 +310,7 @@ res = await worker.fetch(request('/api/place-order', {
   delivery: { line1: '1 Main St', city: 'Cape Town' },
   deliveryMethod: 'delivery',
   items: [{ productId: 'p2', qty: 2 }],
-}), env);
+}, custAuth('buyer@example.com')), env);
 data = await res.json();
 check('stock rejection 400', res.status === 400, data);
 check('stock rejection message', /Only 1/.test(data.error || ''), data.error);
@@ -311,7 +322,7 @@ res = await worker.fetch(request('/api/place-order', {
   deliveryMethod: 'delivery',
   items: [{ productId: 'p1', qty: 1 }],
   discountCode: 'NOPE',
-}), env);
+}, custAuth('buyer@example.com')), env);
 data = await res.json();
 check('bad promo 400', res.status === 400 && /not valid/.test(data.error || ''), data);
 
@@ -346,7 +357,7 @@ res = await worker.fetch(request('/api/place-order', {
   delivery: { line1: '1 Main St', city: 'Cape Town' },
   deliveryMethod: 'delivery', paymentMethod: 'eft',
   items: [{ productId: 'p2', qty: 1 }, { productId: 'p2', qty: 1 }],
-}), env);
+}, { ...custAuth('split@example.com'), 'CF-Connecting-IP': '10.9.9.9' }), env);
 data = await res.json();
 check('split lines rejected 400', res.status === 400 && /Only 1/.test(data.error || ''), data);
 
@@ -383,12 +394,13 @@ const freshIp = () => ({ 'CF-Connecting-IP': '10.0.0.' + (++ipN) });
 let mailN = 0;
 async function order(code, items, extra = {}) {
   calls = []; lastCommit = null; queries = [];
+  const contactEmail = extra.email || ('promo' + (++mailN) + '@example.com');
   const r = await worker.fetch(request('/api/place-order', {
-    contact: { name: 'Test Buyer', email: extra.email || ('promo' + (++mailN) + '@example.com'), phone: '0821234567' },
+    contact: { name: 'Test Buyer', email: contactEmail, phone: '0821234567' },
     delivery: { line1: '1 Main St', city: 'Cape Town' },
     deliveryMethod: extra.method || 'delivery',
     items, discountCode: code,
-  }, { ...freshIp(), ...(extra.headers || {}) }), env);
+  }, { ...freshIp(), ...custAuth(contactEmail), ...(extra.headers || {}) }), env);
   return { res: r, data: await r.json() };
 }
 async function promo(code, items, headers = {}) {
@@ -474,7 +486,7 @@ check('once: email match ignores case', o.res.status === 400 && /already used/.t
 o = await order('ONCE', [{ productId: 'p1', qty: 1 }], { email: 'cancelled@example.com' });
 check('once: a cancelled earlier use does not count', o.res.status === 200, o.data);
 historyOrders.push({ id: 'h5', uid: 'uid1', email: 'other@example.com', status: 'pending', code: 'ONCE' });
-o = await order('ONCE', [{ productId: 'p1', qty: 1 }], { email: 'fresh@example.com', headers: adminAuth });
+o = await order('ONCE', [{ productId: 'p1', qty: 1 }], { email: 'fresh@example.com', headers: custAuth('fresh@example.com', 'uid1') });
 check('once: matched by signed-in uid too', o.res.status === 400 && /already used/.test(o.data.error || ''), o.data);
 
 // 20. First order only.
@@ -519,7 +531,7 @@ check('order: automatic offer applied (200-15+60=245)', o.res.status === 200 && 
 check('order: promotions[] recorded, no discountCode', o.data.order && o.data.order.promotions.length === 1 && o.data.order.promotions[0].id === 'auto15' && o.data.order.promotions[0].method === 'automatic' && !o.data.order.discountCode, o.data.order);
 check('order: per-line saving on the item', o.data.order && o.data.order.items[0].discount === 15, o.data.order && o.data.order.items);
 check('order: promotion usedCount + redemption + usage written', getDoc('promotions/auto15').usedCount === 1 && redemptionsFor(o.data.order.id).length === 1 &&
-  getDoc('promoUsage/auto15__email:' + o.data.order.customer.email).count === 1, [getDoc('promotions/auto15'), redemptionsFor(o.data.order.id)]);
+  getDoc('promoUsage/auto15__uid:u-' + o.data.order.customer.email.toLowerCase()).count === 1, [getDoc('promotions/auto15'), redemptionsFor(o.data.order.id)]);
 check('order: promotionCounted + discountCounted set', o.data.order.promotionCounted === true && o.data.order.discountCounted === true);
 
 // 23. One discount per sale: the best single offer wins.
@@ -566,10 +578,10 @@ o = await order('ONCENEW', [{ productId: 'p1', qty: 1 }], { email: 'pc@example.c
 check('perCustomer: first use ok', o.res.status === 200 && o.data.order.discountAmount === 30, o.data);
 o = await order('ONCENEW', [{ productId: 'p1', qty: 1 }], { email: 'PC@example.com' });
 check('perCustomer: second use by email refused', o.res.status === 400 && /already used/.test(o.data.error || ''), o.data);
-o = await order('ONCENEW', [{ productId: 'p1', qty: 1 }], { email: 'pcuid1@example.com', headers: adminAuth });
+o = await order('ONCENEW', [{ productId: 'p1', qty: 1 }], { email: 'pcuid1@example.com', headers: custAuth('pcuid1@example.com', 'uid1') });
 check('perCustomer: signed-in first use ok', o.res.status === 200, o.data);
 check('perCustomer: usage keyed by uid', getDoc('promoUsage/pc1__uid:uid1') && getDoc('promoUsage/pc1__uid:uid1').count === 1, [...store.keys()].filter((k) => k.startsWith('promoUsage/pc1')));
-o = await order('ONCENEW', [{ productId: 'p1', qty: 1 }], { email: 'pcuid2@example.com', headers: adminAuth });
+o = await order('ONCENEW', [{ productId: 'p1', qty: 1 }], { email: 'pcuid2@example.com', headers: custAuth('pcuid2@example.com', 'uid1') });
 check('perCustomer: second use by the same uid (new email) refused', o.res.status === 400 && /already used/.test(o.data.error || ''), o.data);
 q = await quote([{ productId: 'p1', qty: 1 }], 'oncenew');
 check('perCustomer: signed-out quote asks to sign in', /sign in/i.test(q.data.codeError || ''), q.data);
@@ -581,8 +593,9 @@ promoDoc('pc2', { name: 'Once again', method: 'coupon', code: 'RACE', channels: 
   reward: { kind: 'fixed', amount: 10, applyTo: 'qualifying' } });
 putDoc('promoCodes/RACE', { promotionId: 'pc2' });
 beforeCommit = () => {
-  putDoc('orders/rival', { id: 'rival', status: 'pending', customer: { email: 'racer@example.com' }, promotions: [{ id: 'pc2' }] });
-  putDoc('promoUsage/pc2__email:racer@example.com', { promotionId: 'pc2', key: 'email:racer@example.com', count: 1 });
+  putDoc('orders/rival', { id: 'rival', uid: 'u-racer@example.com', status: 'pending', customer: { email: 'racer@example.com' }, promotions: [{ id: 'pc2' }] });
+  // Every online order is placed from a signed-in account, so usage is keyed by uid.
+  putDoc('promoUsage/pc2__uid:u-racer@example.com', { promotionId: 'pc2', key: 'uid:u-racer@example.com', count: 1 });
 };
 o = await order('RACE', [{ productId: 'p1', qty: 1 }], { email: 'racer@example.com' });
 check('race: concurrent per-customer use refused after retry', o.res.status === 400 && /already used/.test(o.data.error || ''), o.data);
@@ -656,6 +669,22 @@ o = await order('SAVE10', [{ productId: 'p1', qty: 1 }]);
 globalThis.fetch = yocoFetch;
 check('payment unavailable: order released, legacy use given back', o.res.status === 502 &&
   patches.some((x) => x.url.includes('/discounts/SAVE10') && x.body.fields.usedCount.integerValue === '0'), patches.map((x) => x.url));
+
+// 32. Accounts: online orders need a signed-in account with a verified email.
+o = await order('', [{ productId: 'p1', qty: 1 }], { email: 'acct@example.com', headers: { Authorization: '' } });
+check('auth: no token -> 401 "Please sign in"', o.res.status === 401 && /sign in/i.test(o.data.error || '') && !lastCommit, o.data);
+o = await order('', [{ productId: 'p1', qty: 1 }], { email: 'acct@example.com', headers: badAuth });
+check('auth: invalid token -> 401', o.res.status === 401 && !lastCommit, o.data);
+o = await order('', [{ productId: 'p1', qty: 1 }], { email: 'acct@example.com', headers: custAuth('acct@example.com', null, false) });
+check('auth: unverified email -> 403 "verify your email"', o.res.status === 403 && /verify your email/i.test(o.data.error || '') && !lastCommit, o.data);
+o = await order('', [{ productId: 'p1', qty: 1 }], { email: 'someone-else@example.com', headers: custAuth('acct@example.com') });
+check('auth: order email differs from account email -> 400', o.res.status === 400 && /match your account email/i.test(o.data.error || '') && !lastCommit, o.data);
+o = await order('', [{ productId: 'p1', qty: 1 }], { email: 'ACCT@example.com', headers: custAuth('acct@example.com', 'acct-uid') });
+check('auth: verified account (email case-insensitive) -> ok, uid recorded', o.res.status === 200 && o.data.order.uid === 'acct-uid' && !!o.data.redirectUrl, o.data);
+q = await quote([{ productId: 'p1', qty: 1 }]);
+check('auth: quote still works signed out', q.res.status === 200 && q.data.subtotal === 100, q.data);
+v = await promo('save10', [{ productId: 'p1', qty: 1 }]);
+check('auth: validate-promo still works signed out', v.res.status === 200 && v.data.amount === 10, v.data);
 
 storeOrdersInQueries = false;
 console.log(failures === 0 ? 'ALL TESTS PASSED' : failures + ' TEST(S) FAILED');

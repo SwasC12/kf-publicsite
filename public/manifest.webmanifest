@@ -1,7 +1,7 @@
 {
   "name": "Kaua Fragrances",
   "short_name": "Kaua",
-  "description": "Order online, pay by EFT.",
+  "description": "Eau de parfum inspired by designer scents. Order online, pay securely by card.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

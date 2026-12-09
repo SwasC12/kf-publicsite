@@ -34,7 +34,7 @@ export interface Product {
   gallery?: string[]; // extra image URLs
   category?: string;
   gender?: string; // Men | Women
-  inspiredBy?: string; // "smells like" — e.g. "Tom Ford Oud Wood"
+  inspiredBy?: string; // the scent it is inspired by — e.g. "Tom Ford Oud Wood"
   notesTop?: string;
   notesHeart?: string;
   notesBase?: string;
@@ -77,6 +77,10 @@ export interface CustomerProfile {
   phone: string;
   billing: Address;
   delivery: Address;
+  /** Marketing opt-in (POPIA): explicit, unticked by default. */
+  newsletter?: boolean;
+  /** When the newsletter choice was last made (epoch ms). */
+  newsletterAt?: number;
   updatedAt: number;
 }
 
@@ -264,6 +268,8 @@ export interface Banner {
   title: string;
   subtitle?: string;
   imageUrl?: string;
+  /** Optional phone artwork (shown below 768px) for banners with text baked into the image. */
+  mobileImageUrl?: string;
   ctaText?: string;
   ctaLink?: string;
   active: boolean;

@@ -6,18 +6,45 @@
         <p>Add a fragrance or two, then come back to check out.</p>
         <a class="btn primary" routerLink="/">Browse fragrances</a>
       </div>
-    } @else if (settings.settings().storeOpen === false) {
+    } @else if (!settings.storeOpen()) {
       <div class="empty-state">
-        <h1 class="empty-title">We're currently closed</h1>
-        <p>{{ settings.settings().storeClosedMessage || 'The shop is temporarily not taking orders. Please check back soon.' }}</p>
+        <h1 class="empty-title">We're not taking online orders right now</h1>
+        <p>{{ settings.settings().storeClosedMessage || "You can still order with us on WhatsApp — we'll confirm stock and payment there." }}</p>
+        @if (waCart(); as wa) {
+          <a class="btn big wa-btn" [href]="wa" target="_blank" rel="noopener">
+            <app-icon name="whatsapp" [size]="18" /> Send this order on WhatsApp
+          </a>
+        }
         <a class="btn" routerLink="/">Back to shop</a>
+      </div>
+    } @else if (!auth.ready()) {
+      <div class="empty-state" aria-busy="true">
+        <span class="spinner" aria-hidden="true"></span>
+        <p>Checking your account…</p>
       </div>
     } @else if (!auth.isLoggedIn()) {
       <div class="empty-state">
         <app-icon name="user" [size]="36" />
         <h1 class="empty-title">Sign in to check out</h1>
-        <p>Create an account or sign in so we can save your details and order history.</p>
+        <p>To buy, you'll need an account with a verified email address. It keeps your receipts, order
+          tracking and saved addresses in one place.</p>
         <a class="btn primary" routerLink="/account" [queryParams]="{ return: '/checkout' }">Sign in or create account</a>
+      </div>
+    } @else if (!auth.user()?.emailVerified) {
+      <div class="empty-state verify-step">
+        <app-icon name="mail" [size]="36" />
+        <h1 class="empty-title">Verify your email</h1>
+        <p>We sent a verification link to <strong>{{ auth.user()?.email }}</strong>. Open it, then come back
+          here to continue. (Check your spam or promotions folder if it isn't in your inbox.)</p>
+        <div class="verify-actions" aria-live="polite">
+          @if (verifySent()) { <p class="field-ok"><app-icon name="check" [size]="14" /> A new link is on its way.</p> }
+          @if (verifyPending()) { <p class="field-error">We can't see the verification yet — open the link in the email, then try again.</p> }
+          @if (auth.error()) { <p class="field-error">{{ auth.error() }}</p> }
+        </div>
+        <button type="button" class="btn primary" (click)="checkVerified()" [disabled]="checking()">
+          {{ checking() ? 'Checking…' : "I've verified — continue" }}
+        </button>
+        <button type="button" class="btn" (click)="resendVerification()" [disabled]="auth.busy()">Resend verification email</button>
       </div>
     } @else if (!cust.profile()) {
       <div class="empty-state" aria-busy="true">
@@ -50,10 +77,10 @@
             <div class="field-row">
               <div class="field">
                 <label for="co-email">Email</label>
-                <input id="co-email" type="email" name="email" [(ngModel)]="email" required autocomplete="email"
-                       inputmode="email" autocapitalize="off" spellcheck="false"
-                       (blur)="touch('email')" [attr.aria-invalid]="!!error('email')" aria-describedby="co-email-err" />
-                @if (error('email'); as e) { <p class="field-error" id="co-email-err">{{ e }}</p> }
+                <!-- Orders go to the verified account email (the server checks it matches). -->
+                <input id="co-email" type="email" name="email" [ngModel]="accountEmail()" readonly autocomplete="email"
+                       aria-describedby="co-email-hint" />
+                <p class="field-hint" id="co-email-hint">Your account email — receipts and updates go here.</p>
               </div>
               <div class="field">
                 <label for="co-phone">Phone / WhatsApp</label>
@@ -180,6 +207,12 @@
                 <a routerLink="/privacy" target="_blank">Privacy Policy</a>.</span>
             </label>
             @if (error('terms'); as e) { <p class="field-error" id="co-terms-err">{{ e }}</p> }
+            @if (cust.profile()?.newsletter !== true) {
+              <label class="check-row">
+                <input type="checkbox" [(ngModel)]="newsletter" name="newsletter" />
+                <span>Send me news &amp; offers (unsubscribe anytime)</span>
+              </label>
+            }
           </fieldset>
 
           @if (orders.error()) {

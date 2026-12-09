@@ -7,7 +7,7 @@
           <div class="pd-image">
             @if (mainImage(p); as main) {
               <img [src]="main" [attr.srcset]="mainSrcset(main) || null" sizes="(min-width: 900px) 50vw, 100vw"
-                   [alt]="p.name" width="600" height="600" fetchpriority="high" decoding="async" (error)="imgErr($event)" />
+                   [alt]="title(p)" width="600" height="600" fetchpriority="high" decoding="async" (error)="imgErr($event)" />
             }
             @else { <span class="thumb-fallback"><app-icon name="droplet" [size]="72" /></span> }
             <span class="badges">
@@ -28,16 +28,15 @@
         </div>
 
         <div class="pd-info">
-          @if (p.category || p.gender) {
-            <div class="pd-tags">
-              @if (p.gender) { <span class="pd-tag">{{ p.gender }}</span> }
-              @if (p.category) { <span class="pd-tag">{{ p.category }}</span> }
-            </div>
+          @if (tags(p); as t) {
+            @if (t.length) {
+              <div class="pd-tags">
+                @for (tag of t; track tag) { <span class="pd-tag">{{ tag }}</span> }
+              </div>
+            }
           }
-          <h1 class="pd-name">{{ p.name }}</h1>
-          @if (p.inspiredBy) {
-            <p class="pd-inspired">Smells like <strong>{{ p.inspiredBy }}</strong></p>
-          }
+          <h1 class="pd-name">{{ title(p) }}</h1>
+          <p class="pd-inspired">Inspired by <strong>{{ inspired(p) }}</strong></p>
 
           @if ((p.ratingCount || 0) > 0) {
             <a class="rating-row" href="#reviews" (click)="$event.preventDefault(); scrollToReviews()">
@@ -77,14 +76,39 @@
               <p class="stock-low"><app-icon name="droplet" [size]="14" /> Only {{ sz.stockQty }} left</p>
             }
 
-            @if (available(sz)) {
-              <div class="pd-buy" #buyActions>
+            @if (available(sz) && !settings.storeOpen()) {
+              <!-- Store closed: no cart, order through WhatsApp instead. -->
+              <div class="closed-note" role="status">
+                <strong>Online ordering is paused.</strong>
+                <span>{{ settings.settings().storeClosedMessage || 'You can still order this scent with us on WhatsApp.' }}</span>
+              </div>
+              <div class="pd-buy closed" #buyActions>
+                @if (waOrder(p); as wa) {
+                  <a class="btn big wa-btn add-main" [href]="wa" target="_blank" rel="noopener">
+                    <app-icon name="whatsapp" [size]="18" /> Order on WhatsApp
+                  </a>
+                } @else {
+                  <a class="btn big add-main" routerLink="/contact">Contact us to order</a>
+                }
+                <button type="button" class="btn big icon-only save-btn" [class.on]="fav.has(p.id)" (click)="fav.toggle(p.id)"
+                        [attr.aria-pressed]="fav.has(p.id)" [attr.aria-label]="fav.has(p.id) ? 'Remove from saved' : 'Save for later'">
+                  <app-icon name="heart" [size]="18" [filled]="fav.has(p.id)" />
+                </button>
+              </div>
+            } @else if (available(sz)) {
+              <div class="pd-buy" [class.has-wa]="!!waOrder(p)" #buyActions>
                 <div class="qty-row" role="group" aria-label="Quantity">
                   <button type="button" class="qbtn" (click)="dec()" [disabled]="qty() <= 1" aria-label="Decrease quantity"><app-icon name="minus" [size]="16" /></button>
                   <span class="qval" aria-live="polite">{{ qty() }}</span>
                   <button type="button" class="qbtn" (click)="inc()" [disabled]="sz.stockQty != null && qty() >= sz.stockQty" aria-label="Increase quantity"><app-icon name="plus" [size]="16" /></button>
                 </div>
                 <button type="button" class="btn primary big add-main" (click)="add(p)"><app-icon name="bag" [size]="18" /> Add to cart</button>
+                @if (waOrder(p); as wa) {
+                  <a class="btn big icon-only wa-icon" [href]="wa" target="_blank" rel="noopener"
+                     aria-label="Ask or order on WhatsApp" title="Ask or order on WhatsApp">
+                    <app-icon name="whatsapp" [size]="20" />
+                  </a>
+                }
                 <button type="button" class="btn big icon-only save-btn" [class.on]="fav.has(p.id)" (click)="fav.toggle(p.id)"
                         [attr.aria-pressed]="fav.has(p.id)" [attr.aria-label]="fav.has(p.id) ? 'Remove from saved' : 'Save for later'">
                   <app-icon name="heart" [size]="18" [filled]="fav.has(p.id)" />
@@ -115,9 +139,9 @@
           }
 
           <ul class="pd-assure">
+            <li>Eau de parfum</li>
             <li>Secure card payment</li>
             <li>Nationwide delivery</li>
-            <li>Long-lasting, alcohol-free oil</li>
           </ul>
 
           @if (p.description) { <p class="pd-desc">{{ p.description }}</p> }
@@ -140,9 +164,8 @@
             </div>
           }
 
-          @if (p.inspiredBy) {
-            <p class="pd-disclaimer">Our own interpretation of {{ p.inspiredBy }} — not affiliated with or endorsed by the original brand.</p>
-          }
+          <p class="pd-disclaimer">Our own interpretation of {{ inspired(p) }} — not affiliated with or endorsed by the original brand.
+            Brand names are used only to describe the scent.</p>
 
           <!-- Reviews -->
           <section class="notes-block reviews" id="reviews" aria-labelledby="reviews-title">
@@ -161,8 +184,18 @@
 
             @if (reviewSent()) {
               <p class="field-ok"><app-icon name="check" [size]="14" /> Thanks! Your review will appear once we've approved it.</p>
+            } @else if (!reviewOpen()) {
+              <button type="button" class="btn review-toggle" (click)="openReview()" aria-expanded="false" aria-controls="review-form">
+                <app-icon name="star" [size]="16" /> Write a review
+              </button>
             } @else {
-              <form class="review-form" (ngSubmit)="submitReview(p)">
+              <form class="review-form" id="review-form" (ngSubmit)="submitReview(p)">
+                <div class="review-form-head">
+                  <p class="review-form-title">Write a review</p>
+                  <button type="button" class="icon-btn" (click)="reviewOpen.set(false)" aria-label="Close review form" aria-expanded="true" aria-controls="review-form">
+                    <app-icon name="x" [size]="18" />
+                  </button>
+                </div>
                 <p class="field-label" id="rating-label">Your rating</p>
                 <div class="star-pick" role="radiogroup" aria-labelledby="rating-label">
                   @for (s of [1,2,3,4,5]; track s) {
@@ -201,8 +234,8 @@
                   <span class="badges">@if (!r.inStock) { <span class="badge-tag dark">Sold out</span> }</span>
                 </a>
                 <div class="card-body">
-                  @if (r.inspiredBy) { <span class="p-inspired">Smells like {{ r.inspiredBy }}</span> }
-                  <a class="p-name" [routerLink]="['/product', r.id]">{{ r.name }}</a>
+                  <span class="p-inspired">Inspired by {{ inspired(r) }}</span>
+                  <a class="p-name" [routerLink]="['/product', r.id]">{{ title(r) }}</a>
                   <div class="p-foot">
                     <span class="p-price">@if (hasSizes(r)) { <span class="from">From</span> }<span class="now">{{ price(startingPrice(r)) }}</span></span>
                     <a class="add-btn ghost" [routerLink]="['/product', r.id]">View</a>
@@ -215,12 +248,16 @@
       }
 
       @if (showBar() && selectedSize(); as sz) {
-        <div class="buy-bar" role="region" aria-label="Quick add to cart">
+        <div class="buy-bar" role="region" [attr.aria-label]="settings.storeOpen() ? 'Quick add to cart' : 'Order on WhatsApp'">
           <div class="buy-bar-info">
-            <span class="buy-bar-name">{{ p.name }}</span>
+            <span class="buy-bar-name">{{ title(p) }}</span>
             <span class="buy-bar-price">{{ price(effSize(sz)) }}@if (sz.size) { · {{ sz.size }} }</span>
           </div>
-          <button type="button" class="btn primary" (click)="add(p)"><app-icon name="bag" [size]="16" /> Add to cart</button>
+          @if (settings.storeOpen()) {
+            <button type="button" class="btn primary" (click)="add(p)"><app-icon name="bag" [size]="16" /> Add to cart</button>
+          } @else if (waOrder(p)) {
+            <a class="btn wa-btn" [href]="waOrder(p)" target="_blank" rel="noopener"><app-icon name="whatsapp" [size]="16" /> Order on WhatsApp</a>
+          }
         </div>
       }
     } @else if (svc.loading()) {

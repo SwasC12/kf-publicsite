@@ -7,6 +7,9 @@
 import {
   priceCart, fromLegacyDiscount, legacyPromotionId, customerKey, redemptionId, usageId, giftKey, toRand,
 } from "../shared/promotions/engine.ts";
+import {
+  renderEmail, normalizeTemplate, defaultTemplate, templateInfo, sampleVars, orderVars, baseVars, productCard,
+} from "../shared/email/render.ts";
 
 const FROM_HELLO = 'Kauā Fragrances <hello@kauafragrances.co.za>';
 const FROM_ORDERS = 'Kauā Fragrances <orders@kauafragrances.co.za>';
@@ -34,12 +37,20 @@ export default {
     const url = new URL(request.url);
     if (url.pathname.indexOf("/api/") === 0) {
       if (request.method === "OPTIONS") return cors(new Response(null, { status: 204 }), request);
+      // Newsletter unsubscribe: a link in the email (GET) or the mail app's
+      // one-click POST (RFC 8058). Authorised by its signed token alone.
+      if (url.pathname === "/api/newsletter/unsubscribe") {
+        if (!(await edgeLimit(env, url.pathname + ":" + clientIp(request)))) return unsubscribePage(429, "Too many requests", "Please try again in a minute.");
+        return await handleUnsubscribe(request, env);
+      }
       const origin = request.headers.get("Origin");
       // /api/send-email is protected by a Firebase ID token (welcome) or an
       // admin token/key (status/restock), so it may be called from the admin app
       // on its own domain. Public order/promo endpoints stay origin-locked.
       // /api/cloudinary-sign is admin-token protected in the same way.
-      if (url.pathname !== "/api/send-email" && url.pathname !== "/api/cloudinary-sign" && !originAllowed(origin, env)) {
+      // /api/email/test and /api/newsletter/send are admin-token only, too.
+      if (url.pathname !== "/api/send-email" && url.pathname !== "/api/cloudinary-sign" &&
+          url.pathname !== "/api/email/test" && url.pathname !== "/api/newsletter/send" && !originAllowed(origin, env)) {
         return json({ error: "Origin not allowed" }, 403);
       }
       if (url.pathname === "/api/yoco/webhook" && (request.method === "GET" || request.method === "HEAD")) {
@@ -65,6 +76,8 @@ export default {
       if (url.pathname === "/api/yoco/webhook") return await handleYocoWebhook(request, env);
       if (url.pathname === "/api/send-email") return cors(await handleSend(request, env), request);
       if (url.pathname === "/api/cloudinary-sign") return cors(await handleCloudinarySign(request, env), request);
+      if (url.pathname === "/api/email/test") return cors(await handleEmailTest(request, env), request);
+      if (url.pathname === "/api/newsletter/send") return cors(await handleNewsletterSend(request, env), request);
       return cors(json({ error: "Not found" }, 404), request);
     }
     if (url.pathname === "/sitemap.xml") {
@@ -74,7 +87,11 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(expireUnpaidOrders(env));
+    // One waitUntil for both jobs: unpaid-order expiry and newsletters whose time has come.
+    ctx.waitUntil(Promise.all([
+      expireUnpaidOrders(env),
+      sendDueNewsletters(env).catch(function () { /* recorded on the doc */ }),
+    ]));
   },
 };
 
@@ -270,8 +287,10 @@ async function handleSend(request, env) {
       return json({ error: "Recipient does not match the signed-in account" }, 403);
     }
     try {
-      await sendEmail(env, { from: FROM_HELLO, to, replyTo: "hello@kauafragrances.co.za",
-        subject: "Welcome to Kauā Fragrances", html: welcomeHtml(name) });
+      const mail = await composeEmail(env, "welcome",
+        Object.assign(baseVars(SITE_URL), { customer: { name: name, firstName: name.split(" ")[0], email: to } }),
+        { subject: "Welcome to Kauā Fragrances", html: welcomeHtml(name) });
+      await sendEmail(env, Object.assign({ from: FROM_HELLO, to, replyTo: "hello@kauafragrances.co.za" }, mail));
       return json({ ok: true });
     } catch (e) {
       return json({ error: "Send failed" }, 502);
@@ -282,8 +301,11 @@ async function handleSend(request, env) {
     if (!(await adminAuthorized(request, env))) return json({ error: "Forbidden" }, 403);
     const product = clip(body.productName, 80) || "A fragrance you wanted";
     try {
-      await sendEmail(env, { from: FROM_HELLO, to, replyTo: "hello@kauafragrances.co.za",
-        subject: "Back in stock: " + product, html: restockHtml(product) });
+      const mail = await composeEmail(env, "restock", async function () {
+        const card = await restockCard(env, body.productId, product);
+        return Object.assign(baseVars(SITE_URL), { product: card, customer: { name: name, firstName: name.split(" ")[0], email: to } });
+      }, { subject: "Back in stock: " + product, html: restockHtml(product) });
+      await sendEmail(env, Object.assign({ from: FROM_HELLO, to, replyTo: "hello@kauafragrances.co.za" }, mail));
       return json({ ok: true });
     } catch (e) {
       return json({ error: "Send failed" }, 502);
@@ -301,9 +323,16 @@ async function handleSend(request, env) {
       ? "Payment received — order " + ref
       : st === "delivered" ? "Order " + ref + " delivered" : "Your order " + ref + " is on its way";
     try {
-      await sendEmail(env, { from: FROM_ORDERS, to, replyTo: "orders@kauafragrances.co.za",
+      const given = {
+        reference: ref, status: st, total: Number(body.total) || 0, customer: { name: name, email: to },
+        courier: clip(body.courier, 80), trackingNumber: clip(body.trackingNumber, 80), trackingUrl: clip(body.trackingUrl, 500),
+      };
+      const mail = await composeEmail(env, "status-" + st, async function () {
+        return orderVars(await statusOrder(env, given), SITE_URL);
+      }, {
         subject: subject, html: statusHtml(name, ref, st, Number(body.total) || 0,
           clip(body.courier, 80), clip(body.trackingNumber, 80), clip(body.trackingUrl, 500)) });
+      await sendEmail(env, Object.assign({ from: FROM_ORDERS, to, replyTo: "orders@kauafragrances.co.za" }, mail));
       return json({ ok: true });
     } catch (e) {
       return json({ error: "Send failed" }, 502);
@@ -367,13 +396,17 @@ async function handleRequestPasswordReset(request, env) {
       createdAt: Date.now(),
     });
     const link = SITE_URL + "/reset-password?token=" + token;
-    await sendEmail(env, {
+    const mail = await composeEmail(env, "password-reset",
+      Object.assign(baseVars(SITE_URL), {
+        reset: { url: link, expiresIn: "30 minutes" },
+        customer: { name: user.displayName || "there", firstName: String(user.displayName || "there").split(" ")[0], email: email },
+      }),
+      { subject: "Reset your Kauā Fragrances password", html: resetHtml(link) });
+    await sendEmail(env, Object.assign({
       from: FROM_HELLO,
       to: email,
       replyTo: "hello@kauafragrances.co.za",
-      subject: "Reset your Kauā Fragrances password",
-      html: resetHtml(link),
-    });
+    }, mail));
     return json({ ok: true });
   } catch (e) {
     return json({ ok: true });
@@ -866,11 +899,13 @@ async function settleOrderPaid(env, order, paymentId) {
   const paidOrder = Object.assign({}, current, { status: "paid", paidAt: now });
   if (env.RESEND_API_KEY && current.customer && current.customer.email) {
     try {
-      await sendEmail(env, {
-        from: FROM_ORDERS, to: current.customer.email, replyTo: ORDERS_INBOX,
+      const mail = await composeEmail(env, "order-receipt", orderVars(paidOrder, SITE_URL), {
         subject: "Payment received — order " + current.reference,
         html: receiptHtml(paidOrder),
       });
+      await sendEmail(env, Object.assign({
+        from: FROM_ORDERS, to: current.customer.email, replyTo: ORDERS_INBOX,
+      }, mail));
     } catch (e) { /* email is best-effort */ }
   }
   await alertAdmin(env,
@@ -886,13 +921,16 @@ async function alertAdmin(env, title, body, order) {
   try { await sendPush(env, title, body, "orders"); } catch (e) { /* ignore */ }
   if (!env.RESEND_API_KEY) return;
   try {
-    await sendEmail(env, {
-      from: FROM_ORDERS,
-      to: ORDERS_INBOX,
-      replyTo: order && order.customer && order.customer.email ? order.customer.email : ORDERS_INBOX,
+    const vars = Object.assign(order ? orderVars(order, SITE_URL) : baseVars(SITE_URL), { alert: { title: title, body: body } });
+    const mail = await composeEmail(env, order ? "admin-new-order" : "admin-alert", vars, {
       subject: title,
       html: order ? adminOrderHtml(order, body) : shell(`<h1 style="font-size:20px;margin:0 0 8px">${esc(title)}</h1><p style="color:#3b352f;line-height:1.6">${esc(body)}</p>`),
     });
+    await sendEmail(env, Object.assign({
+      from: FROM_ORDERS,
+      to: ORDERS_INBOX,
+      replyTo: order && order.customer && order.customer.email ? order.customer.email : ORDERS_INBOX,
+    }, mail));
   } catch (e) { /* ignore */ }
 }
 
@@ -1635,6 +1673,23 @@ async function handlePlaceOrder(request, env) {
   const rawItems = Array.isArray(body.items) ? body.items : [];
   const name = String(contact.name || "").trim().slice(0, 120);
   const email = String(contact.email || "").trim().slice(0, 200);
+
+  // Online orders need a signed-in account with a verified email (Firebase ID
+  // token, checked with accounts:lookup), and the order goes to that email.
+  const authHeader = request.headers.get("Authorization") || "";
+  const account = authHeader.indexOf("Bearer ") === 0 ? await verifyIdToken(env, authHeader.slice(7)) : null;
+  if (!account || !account.localId) {
+    return json({ error: "Please sign in to place your order." }, 401);
+  }
+  if (account.emailVerified !== true) {
+    return json({ error: "Please verify your email first. Check your inbox for the verification link." }, 403);
+  }
+  const accountEmail = String(account.email || "").trim();
+  if (!accountEmail || accountEmail.toLowerCase() !== email.toLowerCase()) {
+    return json({ error: "The order email must match your account email (" + (accountEmail || "none") + ")." }, 400);
+  }
+  const uid = account.localId;
+
   if (email && !rateLimit("orderemail:" + email.toLowerCase(), 6, 3600000)) {
     return json({ error: "Too many orders from this email in the last hour. Please contact us if this is a mistake." }, 429);
   }
@@ -1657,13 +1712,6 @@ async function handlePlaceOrder(request, env) {
       return json({ error: "One of the cart items is invalid." }, 400);
     }
     items.push({ productId: productId, sizeKey: String(raw.sizeKey || "").trim(), qty: qty });
-  }
-
-  let uid = null;
-  const auth = request.headers.get("Authorization") || "";
-  if (auth.indexOf("Bearer ") === 0) {
-    const user = await verifyIdToken(env, auth.slice(7));
-    if (user) uid = user.localId || null;
   }
 
   let referral = null;
@@ -2441,11 +2489,11 @@ function fromFsValue(v) {
   return null;
 }
 
-async function sendEmail(env, { from, to, subject, html, replyTo }) {
+async function sendEmail(env, { from, to, subject, html, text, replyTo, headers }) {
   const res = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ from, to, subject, html, reply_to: replyTo }),
+    body: JSON.stringify({ from, to, subject, html, text: text || undefined, reply_to: replyTo, headers: headers || undefined }),
   });
   if (!res.ok) throw new Error(`resend ${res.status}: ${await res.text()}`);
 }
@@ -2585,6 +2633,405 @@ function adminOrderHtml(order, headline) {
     <p style="color:#7d766c;font-size:13px">Paid by card (Yoco).</p>`);
 }
 
+// ---------- editable templates (emailTemplates/{key}) ----------
+// Rendered with shared/email/render.ts, the same code as the admin preview.
+// The built-in HTML above stays as the fallback, so an email never breaks
+// because a template is missing, invalid or Firestore is unreachable.
+
+const HELLO_EMAILS = ["welcome", "restock", "password-reset"];
+const SAMPLE_KEYS = ["customer", "order", "tracking", "product", "reset", "alert"];
+const NEWSLETTER_BATCH = 100; // Resend batch API maximum
+const UNSUBSCRIBE_PATH = "/api/newsletter/unsubscribe";
+
+/**
+ * The saved template for `key`, rendered with `vars`; else `fallback`
+ * ({ subject, html } — today's built-in email). `vars` may be a (async)
+ * function so extra lookups only run when a template is actually used.
+ */
+async function composeEmail(env, key, vars, fallback) {
+  if (!env.FIREBASE_SERVICE_ACCOUNT) return fallback;
+  try {
+    const fs = new Firestore(env);
+    const doc = await fs.get("emailTemplates/" + key);
+    const tpl = doc ? normalizeTemplate(doc.data) : null;
+    if (!tpl) return fallback;
+    const data = typeof vars === "function" ? await vars() : vars;
+    const r = renderEmail(tpl, data, { brand: await emailBrand(fs) });
+    return { subject: r.subject, html: r.html, text: r.text };
+  } catch (e) {
+    return fallback;
+  }
+}
+
+/** Shop-wide email brand (emailTemplates/_brand → { brand: {...} }). */
+async function emailBrand(fs) {
+  try {
+    const b = await fs.get("emailTemplates/_brand");
+    return b && b.data ? (b.data.brand || null) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/** Product card for the restock email (image, price, link when we know the id). */
+async function restockCard(env, productId, name) {
+  const id = String(productId || "");
+  if (id && /^[A-Za-z0-9_-]{1,80}$/.test(id)) {
+    try {
+      const doc = await new Firestore(env).get("products/" + id);
+      if (doc) return productCard(Object.assign({ id: id }, doc.data), SITE_URL);
+    } catch (e) { /* fall through */ }
+  }
+  return { name: name, price: "", imageUrl: "", url: SITE_URL };
+}
+
+/** The stored order behind a status email (items, totals), with the given tracking. */
+async function statusOrder(env, given) {
+  try {
+    const rows = await new Firestore(env).query("orders", "reference", "EQUAL", given.reference, 3);
+    const email = String(given.customer.email || "").toLowerCase();
+    const o = rows.find(function (r) {
+      return r && r.customer && String(r.customer.email || "").toLowerCase() === email;
+    });
+    if (o) {
+      return Object.assign({}, o, {
+        status: given.status,
+        courier: given.courier || o.courier || "",
+        trackingNumber: given.trackingNumber || o.trackingNumber || "",
+        trackingUrl: given.trackingUrl || o.trackingUrl || "",
+      });
+    }
+  } catch (e) { /* use what the app sent */ }
+  return given;
+}
+
+/**
+ * POST /api/email/test — admin only. Sends one email with sample data to `to`.
+ * { key, template?, sampleData?, to } for a system email (template = the
+ * unsaved editor content), or { kind: "newsletter", template | newsletterId, to }.
+ */
+async function handleEmailTest(request, env) {
+  if (!env.RESEND_API_KEY) return json({ error: "Email not configured" }, 503);
+  if (!(await adminAuthorized(request, env))) return json({ error: "Forbidden" }, 403);
+  if (!rateLimit("emailtest:" + clientIp(request), 30, 3600000)) {
+    return json({ error: "Too many test emails. Try again later." }, 429);
+  }
+  let body;
+  try { body = await request.json(); } catch { return json({ error: "Bad request" }, 400); }
+  const to = String(body.to || "").trim();
+  if (to.length > 200 || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) return json({ error: "Invalid recipient" }, 400);
+  const newsletter = body.kind === "newsletter";
+  const key = String(body.key || "");
+  if (!newsletter && !templateInfo(key)) return json({ error: "Unknown email" }, 400);
+  const fs = env.FIREBASE_SERVICE_ACCOUNT ? new Firestore(env) : null;
+
+  let tpl = null;
+  try {
+    if (body.template) {
+      tpl = normalizeTemplate(body.template);
+      if (!tpl) return json({ error: "Add a subject and at least one block first." }, 400);
+    } else if (newsletter) {
+      const id = String(body.newsletterId || "");
+      if (fs && /^[A-Za-z0-9_-]{1,80}$/.test(id)) {
+        const d = await fs.get("newsletters/" + id);
+        tpl = d ? normalizeTemplate(d.data) : null;
+      }
+      if (!tpl) return json({ error: "Newsletter not found" }, 404);
+    } else {
+      if (fs) {
+        try {
+          const d = await fs.get("emailTemplates/" + key);
+          tpl = d ? normalizeTemplate(d.data) : null;
+        } catch (e) { tpl = null; }
+      }
+      tpl = tpl || defaultTemplate(key);
+    }
+  } catch (e) {
+    return json({ error: "Could not load the email." }, 503);
+  }
+
+  const vars = sampleVars(newsletter ? "newsletter" : key, SITE_URL);
+  const sample = body.sampleData && typeof body.sampleData === "object" ? body.sampleData : {};
+  for (const k of SAMPLE_KEYS) {
+    if (sample[k] && typeof sample[k] === "object" && !Array.isArray(sample[k])) vars[k] = sample[k];
+  }
+  const r = renderEmail(tpl, vars, {
+    brand: fs ? await emailBrand(fs) : null,
+    unsubscribeUrl: newsletter ? SITE_URL + UNSUBSCRIBE_PATH + "?t=test" : undefined,
+  });
+  try {
+    await sendEmail(env, {
+      from: newsletter || HELLO_EMAILS.indexOf(key) >= 0 ? FROM_HELLO : FROM_ORDERS,
+      to: to,
+      replyTo: newsletter || HELLO_EMAILS.indexOf(key) >= 0 ? "hello@kauafragrances.co.za" : ORDERS_INBOX,
+      subject: "[Test] " + r.subject,
+      html: r.html,
+      text: r.text,
+    });
+  } catch (e) {
+    return json({ error: "Send failed" }, 502);
+  }
+  return json({ ok: true, subject: r.subject });
+}
+
+// ---------- newsletters (newsletters/{id}) ----------
+
+async function hmacB64url(secret, message) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
+  return b64url(new Uint8Array(sig));
+}
+
+/** Personal unsubscribe token: base64url(uid) "." HMAC(NEWSLETTER_SECRET). Fails closed. */
+async function unsubscribeToken(env, uid) {
+  if (!env.NEWSLETTER_SECRET) throw httpError(503, "Newsletter secret missing.");
+  return b64url(new TextEncoder().encode(uid)) + "." + (await hmacB64url(env.NEWSLETTER_SECRET, "unsubscribe:v1:" + uid));
+}
+
+/** The customer uid in a valid token, else null. */
+async function verifyUnsubscribeToken(env, token) {
+  if (!env.NEWSLETTER_SECRET) return null;
+  const m = /^([A-Za-z0-9_-]{1,200})\.([A-Za-z0-9_-]{43})$/.exec(String(token || ""));
+  if (!m) return null;
+  let uid = "";
+  try {
+    const b64 = m[1].replace(/-/g, "+").replace(/_/g, "/");
+    const bin = atob(b64 + "===".slice((b64.length + 3) % 4));
+    uid = new TextDecoder().decode(Uint8Array.from(bin, function (c) { return c.charCodeAt(0); }));
+  } catch (e) {
+    return null;
+  }
+  if (!/^[A-Za-z0-9_@+.-]{1,128}$/.test(uid) || uid === "." || uid === "..") return null;
+  const want = await hmacB64url(env.NEWSLETTER_SECRET, "unsubscribe:v1:" + uid);
+  return safeEqual(want, m[2]) ? uid : null;
+}
+
+/** Customers who opted in (customers/{uid}.newsletter === true), one per email. */
+async function newsletterAudience(fs) {
+  const out = [];
+  const seen = new Set();
+  const page = 500;
+  for (let offset = 0; offset < 50000; offset += page) {
+    const data = await fs.call(":runQuery", { method: "POST", body: { structuredQuery: {
+      from: [{ collectionId: "customers" }],
+      where: { fieldFilter: { field: { fieldPath: "newsletter" }, op: "EQUAL", value: { booleanValue: true } } },
+      orderBy: [{ field: { fieldPath: "__name__" }, direction: "ASCENDING" }],
+      offset: offset,
+      limit: page,
+    } } });
+    const rows = (data || []).filter(function (row) { return row && row.document; });
+    for (const row of rows) {
+      const c = fromFs(row.document);
+      if (!c || c.newsletter !== true) continue; // never mail anyone who hasn't opted in
+      const email = String(c.email || "").trim().toLowerCase();
+      if (email.length > 200 || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || seen.has(email)) continue;
+      seen.add(email);
+      out.push({ uid: row.document.name.split("/").pop(), email: email, name: String(c.name || "").trim().slice(0, 80) });
+    }
+    if (rows.length < page) break;
+  }
+  return out;
+}
+
+/** Resend batch API (≤100 emails per call), retrying politely on 429. */
+async function sendEmailBatch(env, emails) {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch("https://api.resend.com/emails/batch", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + env.RESEND_API_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify(emails),
+    });
+    if (res.ok) return;
+    if (res.status === 429 && attempt < 3) { await sleep(1100 * (attempt + 1)); continue; }
+    throw new Error("resend " + res.status + ": " + String(await res.text()).slice(0, 200));
+  }
+}
+
+/**
+ * Send newsletters/{id} to every subscriber. Claims the doc first (status
+ * "sending", guarded by its updateTime) so a double click or the cron can
+ * never send it twice. Results are written back to the doc.
+ */
+async function sendNewsletter(env, id, scheduledRun) {
+  const fs = new Firestore(env);
+  const doc = await fs.get("newsletters/" + id);
+  if (!doc) throw httpError(404, "Newsletter not found.");
+  const nl = doc.data;
+  if (nl.status === "sent" || nl.status === "sending") throw httpError(409, "This newsletter has already been sent.");
+  if (scheduledRun && nl.status !== "scheduled") return null;
+  const tpl = normalizeTemplate(nl);
+  if (!tpl) throw httpError(400, "Add a subject and at least one block first.");
+  const before = nl.status === "scheduled" ? "scheduled" : "draft";
+  const now = Date.now();
+  try {
+    await fs.commit(null, [{
+      update: { name: fs.docRoot + "/newsletters/" + id, fields: mapFields({ status: "sending", sendStartedAt: now, updatedAt: now }) },
+      updateMask: { fieldPaths: ["status", "sendStartedAt", "updatedAt"] },
+      currentDocument: { updateTime: doc.updateTime },
+    }]);
+  } catch (e) {
+    throw httpError(409, "This newsletter is already being sent.");
+  }
+
+  let audience;
+  try {
+    audience = await newsletterAudience(fs);
+  } catch (e) {
+    await fs.patch("newsletters/" + id, { status: before, updatedAt: Date.now() }).catch(function () {});
+    throw httpError(503, "Could not load the subscriber list. Nothing was sent.");
+  }
+  if (!audience.length) {
+    await fs.patch("newsletters/" + id, { status: before === "scheduled" ? "draft" : before, recipients: 0, updatedAt: Date.now() }).catch(function () {});
+    throw httpError(400, "There are no subscribers yet. Nothing was sent.");
+  }
+
+  const brand = await emailBrand(fs);
+  const stats = { sent: 0, failed: 0, batches: 0 };
+  const errors = [];
+  for (let i = 0; i < audience.length; i += NEWSLETTER_BATCH) {
+    const chunk = audience.slice(i, i + NEWSLETTER_BATCH);
+    const emails = [];
+    for (const c of chunk) {
+      const unsub = SITE_URL + UNSUBSCRIBE_PATH + "?t=" + (await unsubscribeToken(env, c.uid));
+      const name = c.name || "there";
+      const r = renderEmail(tpl, Object.assign(baseVars(SITE_URL), {
+        customer: { name: name, firstName: name.split(/\s+/)[0], email: c.email },
+      }), { brand: brand, unsubscribeUrl: unsub });
+      emails.push({
+        from: FROM_HELLO, to: [c.email], reply_to: "hello@kauafragrances.co.za",
+        subject: r.subject, html: r.html, text: r.text,
+        headers: { "List-Unsubscribe": "<" + unsub + ">", "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" },
+      });
+    }
+    if (i > 0) await sleep(600); // Resend's default limit is 2 requests per second
+    try {
+      await sendEmailBatch(env, emails);
+      stats.sent += chunk.length;
+    } catch (e) {
+      stats.failed += chunk.length;
+      if (errors.length < 10) errors.push(String((e && e.message) || e).slice(0, 200));
+    }
+    stats.batches++;
+  }
+
+  const done = Date.now();
+  const ok = stats.sent > 0;
+  await fs.patch("newsletters/" + id, ok
+    ? { status: "sent", sentAt: done, recipients: audience.length, stats: stats, sendErrors: errors, updatedAt: done }
+    : { status: "draft", recipients: audience.length, stats: stats, sendErrors: errors, lastFailedAt: done, updatedAt: done });
+  return { ok: ok, recipients: audience.length, stats: stats, errors: errors };
+}
+
+/** POST /api/newsletter/send { newsletterId } — admin only. */
+async function handleNewsletterSend(request, env) {
+  if (!env.RESEND_API_KEY || !env.FIREBASE_SERVICE_ACCOUNT) return json({ error: "Email not configured" }, 503);
+  if (!(await adminAuthorized(request, env))) return json({ error: "Forbidden" }, 403);
+  if (!env.NEWSLETTER_SECRET) {
+    return json({ error: "Newsletters aren't set up yet: add the NEWSLETTER_SECRET Worker secret." }, 503);
+  }
+  let body;
+  try { body = await request.json(); } catch { return json({ error: "Bad request" }, 400); }
+  const id = String(body.newsletterId || "");
+  if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) return json({ error: "Bad newsletter id" }, 400);
+  try {
+    const r = await sendNewsletter(env, id, false);
+    return json(r, r.ok ? 200 : 502);
+  } catch (e) {
+    return json({ error: e && e.status ? e.message : "Could not send the newsletter." }, (e && e.status) || 500);
+  }
+}
+
+/** Cron: send newsletters whose scheduled time has passed. */
+async function sendDueNewsletters(env) {
+  if (!env.FIREBASE_SERVICE_ACCOUNT || !env.RESEND_API_KEY || !env.NEWSLETTER_SECRET) return;
+  let rows = [];
+  try {
+    rows = await new Firestore(env).query("newsletters", "status", "EQUAL", "scheduled", 20);
+  } catch (e) {
+    return;
+  }
+  for (const nl of rows) {
+    const at = Number(nl.scheduledAt) || 0;
+    if (!at || at > Date.now()) continue;
+    try { await sendNewsletter(env, nl.id, true); } catch (e) { /* recorded on the doc / already claimed */ }
+  }
+}
+
+/**
+ * GET  /api/newsletter/unsubscribe?t=…  (link in the email) → unsubscribes.
+ * POST same URL: one-click from the mail app (RFC 8058), or "resubscribe=1"
+ * from the button on the confirmation page.
+ */
+async function handleUnsubscribe(request, env) {
+  if (request.method !== "GET" && request.method !== "POST" && request.method !== "HEAD") {
+    return unsubscribePage(405, "Not allowed", "Open the link from the email instead.");
+  }
+  const sorry = "Reply to any of our emails and we'll take you off the list by hand.";
+  if (!env.NEWSLETTER_SECRET || !env.FIREBASE_SERVICE_ACCOUNT) {
+    return unsubscribePage(503, "Something went wrong", "We couldn't update your preferences right now. " + sorry);
+  }
+  const token = new URL(request.url).searchParams.get("t") || "";
+  const uid = await verifyUnsubscribeToken(env, token);
+  if (!uid) return unsubscribePage(400, "This link isn't valid", "The unsubscribe link is incomplete or was changed. " + sorry);
+  // Link scanners often send HEAD first: never change anything on HEAD.
+  if (request.method === "HEAD") return new Response(null, { status: 200, headers: { "Cache-Control": "no-store" } });
+  let resubscribe = false;
+  if (request.method === "POST") {
+    const form = await request.text().catch(function () { return ""; });
+    resubscribe = /(^|&)resubscribe=1(&|$)/.test(form);
+  }
+  try {
+    const fs = new Firestore(env);
+    const doc = await fs.get("customers/" + uid);
+    if (doc) {
+      // Only the two keys firestore.rules lets a customer keep on their own
+      // profile (keys().hasOnly), so their later profile saves still pass.
+      await fs.patch("customers/" + uid, { newsletter: resubscribe, newsletterAt: Date.now() });
+    }
+  } catch (e) {
+    return unsubscribePage(503, "Something went wrong", "We couldn't update your preferences right now. " + sorry);
+  }
+  if (resubscribe) {
+    return unsubscribePage(200, "You're subscribed again", "Welcome back — you'll keep hearing about new scents and offers.");
+  }
+  return unsubscribePage(200, "You're unsubscribed",
+    "You won't get any more newsletters from Kauā Fragrances. Order emails (receipts and delivery updates) still arrive as usual.", token);
+}
+
+/** Small branded page for the unsubscribe link. */
+function unsubscribePage(status, title, message, token) {
+  const again = token
+    ? `<form method="post" action="${UNSUBSCRIBE_PATH}?t=${esc(token)}" style="margin-top:22px">
+        <input type="hidden" name="resubscribe" value="1">
+        <button type="submit" style="background:none;border:1px solid #d8d2ca;color:#3b352f;border-radius:999px;padding:10px 20px;font:inherit;font-size:14px;cursor:pointer">Unsubscribed by mistake? Subscribe again</button>
+      </form>` : "";
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><meta name="color-scheme" content="light"><title>${esc(title)} · Kauā Fragrances</title></head>
+<body style="margin:0;background:#f4f3f0;font-family:'Segoe UI',system-ui,-apple-system,Arial,sans-serif;color:#141210">
+<main style="max-width:480px;margin:48px auto;padding:0 16px">
+  <div style="background:#fff;border-radius:16px;padding:32px 26px;text-align:center;border-top:3px solid #141210">
+    <img src="${SITE_URL}/logo-mark.png" alt="" width="52" height="52" style="object-fit:contain">
+    <div style="font-weight:800;letter-spacing:5px;font-size:16px;margin-top:6px">KAUĀ&nbsp;FRAGRANCES</div>
+    <h1 style="font-size:22px;margin:22px 0 8px">${esc(title)}</h1>
+    <p style="line-height:1.6;color:#3b352f;margin:0">${esc(message)}</p>
+    ${again}
+    <p style="margin-top:26px"><a href="${SITE_URL}" style="color:#7a4a2b;font-weight:700">Visit the shop</a></p>
+  </div>
+</main></body></html>`;
+  return new Response(html, {
+    status: status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Robots-Tag": "noindex",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src https:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    },
+  });
+}
+
 // ---------- helpers ----------
 /** Code, else the promotion name (automatic offers have no code). */
 function discountLabel(order) {
@@ -2605,7 +3052,7 @@ function publicDiscount(d) {
 }
 function safeUrl(u) {
   const s = String(u || '').trim();
-  return /^https?:///i.test(s) ? s : '';
+  return /^https?:\/\//i.test(s) ? s : '';
 }
 function addressLine(d) {
   return [d.line1, d.line2, d.city, d.province, d.postalCode, d.country].filter(Boolean).join(', ');

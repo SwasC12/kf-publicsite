@@ -25,6 +25,8 @@
   --warn: #9a4a0b;
   --accent: var(--ink);
   --accent-dark: #000;
+  --wa-green: #1a7f4b;       /* WhatsApp actions — darker than the brand green for white-text contrast */
+  --wa-green-dark: #146b3e;
 
   /* Type */
   --display: "Montserrat", "Segoe UI", system-ui, sans-serif;
@@ -64,6 +66,8 @@
   --safe-b: env(safe-area-inset-bottom, 0px);
   --safe-l: env(safe-area-inset-left, 0px);
   --safe-r: env(safe-area-inset-right, 0px);
+  /* Height of any sticky bottom bar (buy bar, pay bar); floating buttons sit above it. */
+  --fab-lift: 0px;
 }
 @media (min-width: 900px) { :root { --header-h: 72px; } }
 
@@ -578,6 +582,18 @@ input[readonly] { background: var(--surface-2); }
   .carousel.image-only .car-nav { display: none; }
   .slide-body { padding: var(--s-4) 48px; }
 }
+/* <picture> wrapper is layout-neutral: the img keeps filling the slide. */
+.slide-pic { display: contents; }
+/* Reserved space while the first home content loads (no hero/banner flash). */
+.hero-holder { aspect-ratio: 3.05 / 1; min-height: 110px; margin-bottom: var(--s-7); }
+@media (max-width: 767px) {
+  /* Wide banners with baked-in text are unreadable on phones: use a taller frame,
+     cover-cropped from the centre, or the banner's own mobile artwork (never cropped). */
+  .carousel.image-only, .hero-holder { aspect-ratio: 4 / 3; }
+  .carousel.image-only.mobile-art { aspect-ratio: 1 / 1; }
+  .carousel.image-only .slide-img { object-fit: cover; object-position: center; }
+  .carousel.image-only .slide-pic.has-mobile .slide-img { object-fit: contain; }
+}
 
 /* ---------- Shop toolbar / filters ---------- */
 .featured, .shop-section { margin-bottom: var(--s-7); }
@@ -640,7 +656,8 @@ input[readonly] { background: var(--surface-2); }
 .thumb {
   position: relative; display: block; aspect-ratio: 4 / 5; overflow: hidden; background: #fff;
 }
-.thumb img { width: 100%; height: 100%; object-fit: contain; transition: transform 0.5s var(--ease); }
+/* Identical frames on every card: same ratio, same fill, so names/prices line up across a row. */
+.thumb img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: center; transition: transform 0.5s var(--ease); }
 .card.sold-out .thumb img { opacity: 0.55; filter: grayscale(0.4); }
 .thumb-fallback { color: var(--gold); opacity: 0.6; display: grid; place-items: center; width: 100%; height: 100%; }
 .badges { position: absolute; top: 10px; left: 10px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; pointer-events: none; }
@@ -669,11 +686,14 @@ input[readonly] { background: var(--surface-2); }
 .p-inspired {
   font-family: var(--display); font-size: 0.625rem; font-weight: 600; text-transform: uppercase;
   letter-spacing: 0.08em; color: var(--ink-dim); line-height: 1.4;
-  display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden;
+  /* Up to two lines (never a one-line "INSPIRED BY…" stub); the space is reserved so titles align. */
+  display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  min-height: 2.8em; overflow-wrap: anywhere;
 }
 .p-name {
   font-family: var(--serif); font-size: 1rem; line-height: 1.3; color: var(--ink); text-decoration: none;
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  min-height: 2.6em; overflow-wrap: anywhere;
 }
 .p-name::after { content: ''; position: absolute; inset: 0; z-index: 0; } /* whole card clickable */
 .p-name:hover { text-decoration: underline; }
@@ -703,6 +723,11 @@ input[readonly] { background: var(--surface-2); }
 .add-btn:active { transform: translateY(1px); }
 .add-btn.ghost { background: transparent; color: var(--ink); border-color: var(--line-strong); }
 .add-btn.ghost:hover { border-color: var(--ink); }
+/* Store closed: order through WhatsApp instead of the cart. */
+.add-btn.wa { background: var(--wa-green); border-color: var(--wa-green); white-space: normal; text-align: center; line-height: 1.25; padding: 6px 12px; }
+.add-btn.wa:hover { background: var(--wa-green-dark); border-color: var(--wa-green-dark); }
+.btn.wa-btn { background: var(--wa-green); border-color: var(--wa-green); color: #fff; gap: 8px; }
+.btn.wa-btn:hover { background: var(--wa-green-dark); border-color: var(--wa-green-dark); }
 .card-qty { position: relative; z-index: 1; justify-content: space-between; }
 .fav-btn, .card .qbtn { z-index: 2; }
 @container (min-width: 240px) {
@@ -797,11 +822,29 @@ input[readonly] { background: var(--surface-2); }
 .pd-buy .btn.big { width: 100%; }
 .pd-buy .icon-only { width: 52px; height: auto; }
 .pd-buy .add-main { min-width: 0; padding-left: 12px; padding-right: 12px; }
+/* Inline WhatsApp button next to Add to cart. */
+.pd-buy.has-wa { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+.pd-buy .wa-icon { color: var(--wa-green); border-color: var(--line-strong); }
+.pd-buy .wa-icon:hover { color: #fff; background: var(--wa-green); border-color: var(--wa-green); }
+/* Store closed: WhatsApp order button + save. */
+.pd-buy.closed { grid-template-columns: minmax(0, 1fr) auto; }
+.closed-note {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 4px;
+  margin: var(--s-5) 0 0; padding: var(--s-3) var(--s-4);
+  background: var(--surface-2); border-left: 3px solid var(--gold); border-radius: var(--r-sm);
+  font-size: var(--fs-sm); line-height: 1.5; color: var(--ink-2);
+}
+.closed-note strong { color: var(--ink); }
+.closed-note .btn { margin-top: var(--s-2); }
+.closed-note + .pd-buy { margin-top: var(--s-3); }
 @media (max-width: 400px) {
   .pd-buy .qty-row .qbtn { width: 38px; }
   .pd-buy .qval { min-width: 24px; }
   .pd-buy .add-main app-icon { display: none; }
   .pd-buy .icon-only { width: 48px; }
+  .pd-buy.has-wa { gap: 6px; }
+  .pd-buy.has-wa .icon-only { width: 44px; }
+  .pd-buy.has-wa .add-main { padding-left: 8px; padding-right: 8px; }
 }
 .save-btn.on { color: #b3261e; border-color: #e7b7b3; }
 .oos-block { margin-top: var(--s-5); display: flex; flex-direction: column; align-items: flex-start; gap: var(--s-3); }
@@ -828,7 +871,11 @@ input[readonly] { background: var(--surface-2); }
 .review-head { display: flex; align-items: center; gap: var(--s-2); }
 .review-head strong { font-size: var(--fs-sm); }
 .review-text { margin: 6px 0 0 !important; font-size: var(--fs-sm); }
-.review-form { margin-top: var(--s-4); padding: var(--s-4); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); }
+.review-form { margin-top: var(--s-4); padding: var(--s-4); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); animation: fadeUp 0.25s var(--ease) both; }
+.review-toggle { margin-top: var(--s-4); gap: 8px; }
+.review-toggle app-icon { color: #c8952a; }
+.review-form-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); margin: -6px -8px var(--s-2) 0; }
+.review-form-title { font-family: var(--serif); font-size: var(--fs-md); margin: 0 !important; color: var(--ink) !important; }
 .review-form .field-label { margin-bottom: 2px; }
 .star-pick { display: flex; gap: 0; margin: 0 -8px var(--s-3); }
 .star-btn { width: var(--tap); height: var(--tap); background: none; border: 0; padding: 0; color: #c8952a; display: grid; place-items: center; }
@@ -847,7 +894,8 @@ input[readonly] { background: var(--surface-2); }
     animation: barUp 0.25s var(--ease);
   }
   .buy-bar .btn { flex: none; }
-  body.has-buy-bar .whatsapp-fab { bottom: calc(84px + var(--safe-b)); }
+  /* Floating WhatsApp button rides above the bar (see .whatsapp-fab). */
+  body.has-buy-bar { --fab-lift: 68px; }
   body.has-buy-bar .cart-toast { bottom: calc(88px + var(--safe-b)); }
   body.has-buy-bar .site-footer { padding-bottom: calc(96px + var(--safe-b)); }
 }
@@ -1006,7 +1054,8 @@ input[readonly] { background: var(--surface-2); }
     /* No backdrop blur on phones (scroll jank); background is near-opaque. */
   }
   .pay-fine { margin-top: var(--s-2); }
-  body.on-checkout .whatsapp-fab { display: none; }
+  /* The WhatsApp button rides above the sticky pay bar instead of covering it. */
+  body.on-checkout:has(.pay-bar) { --fab-lift: 100px; }
 }
 
 /* ---------- Confirmation ---------- */
@@ -1150,6 +1199,7 @@ input[readonly] { background: var(--surface-2); }
 }
 .info-page a:not(.btn) { color: var(--gold-ink); font-weight: 600; }
 .info-page .btn { margin-top: var(--s-4); }
+.info-actions { display: flex; flex-wrap: wrap; gap: 0 var(--s-3); }
 .big-tag { font-size: var(--fs-lg); margin: var(--s-5) 0; color: var(--gold-ink) !important; }
 .contact-list { list-style: none; padding: 0; margin: var(--s-5) 0 0; border-top: 1px solid var(--line); }
 .contact-list li { display: flex; flex-wrap: wrap; gap: 4px var(--s-3); padding: var(--s-3) 0; border-bottom: 1px solid var(--line); }
@@ -1178,16 +1228,27 @@ input[readonly] { background: var(--surface-2); }
   letter-spacing: 0.1em; color: var(--gold-soft); padding-left: 10px; border-left: 1px solid rgba(255, 255, 255, 0.2);
 }
 @keyframes toastUp { from { opacity: 0; transform: translate(-50%, 12px); } to { opacity: 1; transform: translate(-50%, 0); } }
+/* Floats above any sticky bottom bar (--fab-lift, set by body.has-buy-bar / checkout),
+   tucks away while scrolling down and comes back on scroll up (.fab-hidden). */
 .whatsapp-fab {
-  position: fixed; right: calc(16px + var(--safe-r)); bottom: calc(16px + var(--safe-b)); z-index: 40;
+  position: fixed; right: calc(16px + var(--safe-r)); bottom: calc(16px + var(--safe-b) + var(--fab-lift)); z-index: 40;
   width: 52px; height: 52px; border-radius: 50%;
   background: #25d366; color: #fff; display: grid; place-items: center;
-  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.2); transition: transform 0.15s;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.2);
+  transition: transform 0.25s var(--ease), opacity 0.2s, bottom 0.25s var(--ease);
 }
 .whatsapp-fab:hover { transform: scale(1.06); }
+.whatsapp-fab.fab-hidden { transform: translateY(calc(100% + 24px)); opacity: 0; pointer-events: none; }
 @media (max-width: 599px) {
   .cart-toast { bottom: calc(80px + var(--safe-b)); }
+  .whatsapp-fab { width: 44px; height: 44px; right: calc(12px + var(--safe-r)); bottom: calc(12px + var(--safe-b) + var(--fab-lift)); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18); }
+  .whatsapp-fab svg { width: 22px; height: 22px; }
 }
+.footer-wa { display: inline-flex; align-items: center; gap: 6px; }
+.field-hint { font-size: var(--fs-xs); color: var(--ink-dim); margin: 4px 0 0; line-height: 1.5; }
+.verify-step .btn { min-width: 240px; }
+.verify-step .verify-actions { flex-direction: column; gap: 4px; }
+.verify-step .verify-actions:empty { display: none; }
 
 /* ---------- Motion preferences ---------- */
 /* The order "mixing" illustration handles reduced motion itself (calmer, not frozen). */

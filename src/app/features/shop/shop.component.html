@@ -1,5 +1,8 @@
 
-    <!-- Hero -->
+    <!-- One hero: the banner carousel when there are active banners, else the text hero. -->
+    @if (!content.ready() && !banners().length) {
+      <div class="hero-holder" aria-hidden="true"></div>
+    } @else if (!banners().length) {
     <section class="hero" [class.has-image]="!!hero().heroImageUrl"
              [style.background-image]="hero().heroImageUrl ? 'url(' + bannerImg(hero().heroImageUrl) + ')' : null">
       <div class="hero-inner">
@@ -10,10 +13,9 @@
                 (click)="cta(hero().heroCtaLink)">{{ hero().heroCtaText || 'Shop the collection' }}</button>
       </div>
     </section>
-
-    <!-- Promo carousel -->
-    @if (banners().length) {
-      <section class="carousel" [class.single]="banners().length === 1" [class.image-only]="imageOnly()"
+    } @else {
+      <h1 class="sr-only">{{ hero().heroTitle || 'Kauā Fragrances' }}</h1>
+      <section class="carousel" [class.single]="banners().length === 1" [class.image-only]="imageOnly()" [class.mobile-art]="mobileArt()"
                aria-roledescription="carousel" aria-label="Promotions"
                (mouseenter)="hoverPaused.set(true)" (mouseleave)="hoverPaused.set(false)"
                (focusin)="hoverPaused.set(true)" (focusout)="onCarouselFocusOut($event)">
@@ -24,11 +26,18 @@
                [attr.aria-label]="(i + 1) + ' of ' + banners().length"
                [attr.aria-hidden]="i !== slide() ? 'true' : null"
                [attr.inert]="i !== slide() ? '' : null">
-            @if (b.imageUrl) {
-              <img class="slide-img" [src]="bannerImg(b.imageUrl)" [attr.srcset]="bannerSrcset(b.imageUrl) || null"
-                   sizes="(min-width: 1240px) 1200px, 100vw" [alt]="b.title || 'Kauā Fragrances promotion'"
-                   [attr.loading]="i === 0 ? 'eager' : 'lazy'" [attr.fetchpriority]="i === 0 ? 'high' : 'low'"
-                   decoding="async" (error)="bannerErr($event)" />
+            @if (b.imageUrl || b.mobileImageUrl) {
+              <!-- Phones get the banner's own mobile artwork when the admin uploaded one. -->
+              <picture class="slide-pic" [class.has-mobile]="!!b.mobileImageUrl">
+                @if (b.mobileImageUrl) {
+                  <source media="(max-width: 767px)" [attr.srcset]="mobileSrcset(b.mobileImageUrl)" sizes="100vw" />
+                }
+                <img class="slide-img" [src]="bannerImg(b.imageUrl || b.mobileImageUrl)"
+                     [attr.srcset]="bannerSrcset(b.imageUrl || b.mobileImageUrl) || null"
+                     sizes="(min-width: 1240px) 1200px, 100vw" [alt]="b.title || 'Kauā Fragrances promotion'"
+                     [attr.loading]="i === 0 ? 'eager' : 'lazy'" [attr.fetchpriority]="i === 0 ? 'high' : 'low'"
+                     decoding="async" (error)="bannerErr($event)" />
+              </picture>
             }
             @if (b.title || b.subtitle || b.ctaText) {
               <div class="slide-body">
@@ -75,7 +84,7 @@
           <label class="search-field">
             <span class="sr-only">Search fragrances</span>
             <app-icon name="search" [size]="16" />
-            <input class="search" type="search" placeholder="Search name or 'smells like'…" enterkeyhint="search"
+            <input class="search" type="search" [placeholder]="narrow() ? 'Search scents' : 'Search by name or inspiration…'" enterkeyhint="search"
                    [value]="search()" (input)="search.set($any($event.target).value)" />
           </label>
           <label class="sort-field">
@@ -139,7 +148,7 @@
       <article class="card" [class.sold-out]="!anyAvailable(p)">
         <button type="button" class="fav-btn" [class.on]="fav.has(p.id)" (click)="fav.toggle(p.id)"
                 [attr.aria-pressed]="fav.has(p.id)"
-                [attr.aria-label]="(fav.has(p.id) ? 'Remove ' : 'Save ') + p.name + (fav.has(p.id) ? ' from saved' : '')">
+                [attr.aria-label]="(fav.has(p.id) ? 'Remove ' : 'Save ') + title(p) + (fav.has(p.id) ? ' from saved' : '')">
           <app-icon name="heart" [size]="18" [filled]="fav.has(p.id)" />
         </button>
         <a class="thumb" [routerLink]="['/product', p.id]" tabindex="-1" aria-hidden="true">
@@ -151,8 +160,8 @@
           </span>
         </a>
         <div class="card-body">
-          @if (p.inspiredBy) { <span class="p-inspired">Smells like {{ p.inspiredBy }}</span> }
-          <a class="p-name" [routerLink]="['/product', p.id]">{{ p.name }}</a>
+          <span class="p-inspired">Inspired by {{ inspired(p) }}</span>
+          <a class="p-name" [routerLink]="['/product', p.id]">{{ title(p) }}</a>
           @if ((p.ratingCount || 0) > 0) {
             <span class="stars card-stars" [attr.aria-label]="'Rated ' + avgRounded(p) + ' out of 5'">
               @for (s of [1,2,3,4,5]; track s) { <app-icon name="star" [size]="12" [filled]="s <= avgRounded(p)" /> }
@@ -171,6 +180,13 @@
             </span>
             @if (!anyAvailable(p)) {
               <a class="add-btn ghost" [routerLink]="['/product', p.id]">Notify me</a>
+            } @else if (!settings.storeOpen()) {
+              @if (waCard(p); as wa) {
+                <a class="add-btn wa" [href]="wa" target="_blank" rel="noopener"
+                   [attr.aria-label]="'Order ' + title(p) + ' on WhatsApp'">Order on WhatsApp</a>
+              } @else {
+                <a class="add-btn ghost" [routerLink]="['/product', p.id]">View</a>
+              }
             } @else if (hasSizes(p)) {
               <a class="add-btn" [routerLink]="['/product', p.id]">Choose size</a>
             } @else if (cart.qtyOf(p.id) > 0) {

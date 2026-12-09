@@ -8,7 +8,8 @@ import { ReferralService } from '@core/services/referral.service';
 import { EmailService } from '@core/services/email.service';
 import { IconComponent } from '@shared/components/icon/icon.component';
 import { Address, emptyAddress } from '@core/models';
-import { SA_PROVINCES, formatPrice } from '@core/utils';
+import { SA_PROVINCES, formatPrice, isValidEmail } from '@core/utils';
+import { getAuthInstance } from '@core/firebase/firebase';
 
 @Component({
   selector: 'app-account',
@@ -36,6 +37,36 @@ export class AccountComponent {
   readonly saved = signal(false);
   readonly resetSent = signal(false);
   readonly verifySent = signal(false);
+  readonly verifyPending = signal(false);
+
+  // Sign-up: email format check + newsletter opt-in (unticked by default, POPIA).
+  newsletter = false;
+  readonly emailTouched = signal(false);
+  private readonly submitted = signal(false);
+  emailError(): string | null {
+    if (this.mode() !== 'up' || (!this.emailTouched() && !this.submitted())) return null;
+    return isValidEmail(this.email) ? null : 'Please enter a valid email address, e.g. name@example.com.';
+  }
+
+  // Account page newsletter toggle (saved immediately).
+  readonly nlSaving = signal(false);
+  readonly nlSaved = signal(false);
+  readonly nlFailed = signal(false);
+  async toggleNewsletter(ev: Event): Promise<void> {
+    const box = ev.target as HTMLInputElement;
+    this.nlSaving.set(true);
+    this.nlSaved.set(false);
+    this.nlFailed.set(false);
+    const ok = await this.cust.setNewsletter(box.checked);
+    this.nlSaving.set(false);
+    if (ok) {
+      this.nlSaved.set(true);
+      setTimeout(() => this.nlSaved.set(false), 2500);
+    } else {
+      box.checked = !box.checked;
+      this.nlFailed.set(true);
+    }
+  }
   readonly refCopied = signal(false);
 
   readonly provinces: string[] = SA_PROVINCES;
@@ -77,10 +108,14 @@ export class AccountComponent {
   }
 
   async refreshVerify(): Promise<void> {
+    this.verifyPending.set(false);
     await this.auth.reloadUser();
     if (this.auth.user()?.emailVerified) {
       this.verifySent.set(false);
       await this.cust.refresh();
+      this.afterAuth(); // back to checkout if that's where they were going
+    } else {
+      this.verifyPending.set(true);
     }
   }
 
@@ -98,8 +133,14 @@ export class AccountComponent {
       const ok = await this.auth.signIn(this.email, this.password);
       if (ok) this.afterAuth();
     } else {
+      this.submitted.set(true);
+      if (!isValidEmail(this.email)) return;
       const ok = await this.auth.signUp(this.name, this.email, this.password);
       if (ok) {
+        // Record the newsletter choice (with its timestamp) on the new profile.
+        const uid = (await getAuthInstance()).currentUser?.uid;
+        if (uid) await this.cust.setNewsletter(this.newsletter, uid);
+        this.verifySent.set(true);
         this.emailSvc.welcome(this.email.trim(), this.name.trim());
         this.afterAuth();
       }

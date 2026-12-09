@@ -1,16 +1,57 @@
 
     <article class="info-page reveal">
       <h1 class="page-title">FAQ</h1>
-      <h2 class="block-title">What are "inspired-by" oils?</h2>
-      <p>They're our own interpretations inspired by popular designer fragrances — not the original brands, and
-        not affiliated with them. Same vibe, oil-based, long-lasting, and far kinder on your wallet.</p>
-      <h2 class="block-title">How long do they last?</h2>
-      <p>Because they're concentrated oils (alcohol-free), they typically last much longer than an eau de toilette
-        — often a full day from a single application.</p>
+
+      <h2 class="block-title">What does "inspired by" mean?</h2>
+      <p>Each of our fragrances is our own interpretation of a well-known designer scent — the same mood and
+        character, made by us. They are not the original fragrances, and we're not affiliated with or endorsed
+        by the brands we name. We mention the original only so you know what the scent is like.</p>
+
+      <h2 class="block-title">What kind of fragrance is it?</h2>
+      <p>All our scents are <strong>eau de parfum</strong> — a sprayable perfume with a higher concentration of
+        fragrance than an eau de toilette.</p>
+
+      <h2 class="block-title">Which sizes are available?</h2>
+      <p><strong>30ml, 50ml and 100ml.</strong> Prices and stock for each size are shown on the product page.</p>
+
+      <h2 class="block-title">How should I wear it?</h2>
+      <p>Spray from about 15 cm onto pulse points — neck, wrists, behind the ears or the inside of the elbows.
+        Let it dry naturally rather than rubbing it in. Fragrance holds best on moisturised skin, and a light
+        mist over clothing can help it linger. Start with one or two sprays; you can always add more.</p>
+
+      <h2 class="block-title">How long does it last?</h2>
+      <p>It honestly depends — on your skin, the weather and the scent itself. Fresh, citrus and light floral
+        scents tend to fade sooner, while woody, amber and oud scents usually stay longer. If you're new to a
+        scent, a 30ml is a good way to see how it wears on you.</p>
+
+      <h2 class="block-title">Delivery or collection?</h2>
+      <p>We deliver nationwide across South Africa; the delivery fee (and any free-delivery threshold) is shown at
+        checkout. Collection is available where offered, and we'll arrange the details with you after you order.
+        Orders are dispatched once payment is confirmed, usually within 1–3 business days. See
+        <a routerLink="/shipping">Shipping &amp; returns</a> for more.</p>
+
       <h2 class="block-title">How do I pay?</h2>
-      <p>By card, at checkout. You'll be taken to <strong>Yoco</strong>'s secure payment page — we never see or store
-        your card details. Once your payment is confirmed we email your receipt and dispatch your order.</p>
+      <p>By card at checkout. You're taken to <strong>Yoco</strong>'s secure payment page — we never see or store
+        your card details. Once your payment is confirmed we email your receipt.</p>
+
+      <h2 class="block-title">Do I need an account?</h2>
+      <p>Yes. To order online you'll need an account with a verified email address — it keeps your receipts,
+        order tracking and saved addresses in one place. <a routerLink="/account">Create one here</a>.</p>
+
+      <h2 class="block-title">Can I return a fragrance?</h2>
+      <p><strong>All sales are final.</strong> Fragrances are hygiene products, so we can't take them back for a
+        change of mind. If something arrives damaged, faulty or wrong, contact us within 7 days of delivery and
+        we'll put it right. Full details are in our <a routerLink="/shipping">returns policy</a>.</p>
+
       <h2 class="block-title">Can I track my order?</h2>
       <p>Yes — use the <a routerLink="/track">Track order</a> page with your reference, or sign in to see your order history.</p>
+
+      <h2 class="block-title">Still have a question?</h2>
+      <p>Message us — we're glad to help you pick a scent or sort out an order.</p>
+      <div class="info-actions">
+        @if (settings.whatsappUrl(); as wa) {
+          <a class="btn wa-btn" [href]="wa" target="_blank" rel="noopener"><app-icon name="whatsapp" [size]="18" /> Chat on WhatsApp</a>
+        }
+        <a class="btn" routerLink="/contact">Contact us</a>
+      </div>
     </article>
-  

@@ -62,6 +62,8 @@ export class AuthService {
       const [m, auth] = await Promise.all([fbAuth(), getAuthInstance()]);
       const cred = await m.createUserWithEmailAndPassword(auth, email.trim(), password);
       if (name.trim()) await m.updateProfile(cred.user, { displayName: name.trim() });
+      // Buying needs a verified email, so send the link straight away.
+      await this.sendVerification(cred.user).catch(() => {});
     });
   }
 
@@ -80,13 +82,34 @@ export class AuthService {
     this.busy.set(true);
     this.error.set(null);
     try {
-      await (await fbAuth()).sendEmailVerification(u);
+      await this.sendVerification(u);
       return true;
     } catch {
-      this.error.set('Could not send the verification email. Please try again shortly.');
+      if (!this.error()) this.error.set('Could not send the verification email. Please try again shortly.');
       return false;
     } finally {
       this.busy.set(false);
+    }
+  }
+
+  /**
+   * Firebase verification email. The link brings the shopper back to the shop
+   * (checkout if they were on their way there); if the continue URL is refused
+   * (e.g. a domain not on the Firebase authorised list) the plain link is sent.
+   */
+  private async sendVerification(u: User): Promise<void> {
+    const m = await fbAuth();
+    const toCheckout = location.pathname.startsWith('/checkout') ||
+      new URLSearchParams(location.search).get('return') === '/checkout';
+    const back = toCheckout ? '/checkout' : '/account';
+    try {
+      await m.sendEmailVerification(u, { url: location.origin + back });
+    } catch (e: any) {
+      if (String(e?.code || '').includes('too-many-requests')) {
+        this.error.set('We just sent you a link — please wait a minute before asking again.');
+        throw e;
+      }
+      await m.sendEmailVerification(u);
     }
   }
 

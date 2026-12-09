@@ -165,3 +165,32 @@ export function productImage(p: { imageUrl?: string; gender?: string }): string 
 /** Card image widths + sizes (2 cols mobile, 3 tablet, 4 desktop; max content ~1200px). */
 export const CARD_WIDTHS = [300, 450, 600, 900];
 export const CARD_SIZES = '(min-width: 1100px) 290px, (min-width: 768px) 33vw, 50vw';
+
+// ---- Names & "inspired by" labels ----------------------------------------------
+const INSPIRED_PREFIX = /^\s*inspired\s+by[\s:\-–—]*/i;
+
+/** The product's name for titles, without a leading "Inspired by". */
+export function displayName(p: { name?: string }): string {
+  const n = String(p.name || '').trim();
+  return n.replace(INSPIRED_PREFIX, '').trim() || n;
+}
+
+/** What the scent is inspired by: `inspiredBy`, else the cleaned product name. */
+export function inspiredByOf(p: { name?: string; inspiredBy?: string }): string {
+  const ib = String(p.inspiredBy || '').replace(INSPIRED_PREFIX, '').trim();
+  return ib || displayName(p);
+}
+
+// ---- WhatsApp -------------------------------------------------------------------
+/** wa.me link for a store number (digits only); '' when no number is set. */
+export function whatsappLink(number: string | undefined, text?: string): string {
+  let digits = String(number || '').replace(/\D/g, '');
+  if (digits.length === 10 && digits.startsWith('0')) digits = '27' + digits.slice(1);
+  if (!digits) return '';
+  return 'https://wa.me/' + digits + (text ? '?text=' + encodeURIComponent(text) : '');
+}
+
+/** "Hi, I'd like to order <name> (<size>)" */
+export function whatsappOrderText(name: string, size?: string): string {
+  return "Hi, I'd like to order " + name + (size ? ' (' + size + ')' : '');
+}

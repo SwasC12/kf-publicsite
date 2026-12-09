@@ -8,7 +8,10 @@ import { SeoService } from '@core/services/seo.service';
 import { FavoritesService } from '@core/services/favorites.service';
 import { IconComponent } from '@shared/components/icon/icon.component';
 import { Product, effectivePrice, isOnSale } from '@core/models';
-import { formatPrice, optimizedImage, imageSrcset, productImage, sizeOptions, sizeEffectivePrice, sizeOnSale, sizeAvailable, fromPrice, CARD_WIDTHS, CARD_SIZES } from '@core/utils';
+import { SettingsService } from '@core/services/settings.service';
+import { formatPrice, optimizedImage, imageSrcset, productImage, sizeOptions, sizeEffectivePrice, sizeOnSale, sizeAvailable, fromPrice, displayName, inspiredByOf, CARD_WIDTHS, CARD_SIZES } from '@core/utils';
+
+const NARROW_QUERY = '(max-width: 599px)';
 
 @Component({
   selector: 'app-shop',
@@ -22,8 +25,23 @@ export class ShopComponent implements OnDestroy {
   readonly content = inject(ContentService);
   readonly fav = inject(FavoritesService);
   readonly cart = inject(CartService);
+  readonly settings = inject(SettingsService);
   private router = inject(Router);
   private route = inject(ActivatedRoute);
+
+  /** Phone-width layout (shorter search placeholder). */
+  private readonly narrowMq = typeof window !== 'undefined' ? window.matchMedia(NARROW_QUERY) : null;
+  readonly narrow = signal(!!this.narrowMq?.matches);
+  private readonly onNarrow = (e: MediaQueryListEvent) => this.narrow.set(e.matches);
+
+  title = displayName;
+  inspired = inspiredByOf;
+  /** "Order on WhatsApp" link for a card while the store is closed ('' without a number). */
+  waCard(p: Product): string {
+    const opts = sizeOptions(p);
+    const size = (opts.find((o) => sizeAvailable(o.size)) ?? opts[0])?.size.size;
+    return this.settings.waOrderLink(displayName(p), size && size !== 'Default' ? size : undefined);
+  }
 
   readonly search = signal('');
   readonly category = signal<'all' | string>('all');
@@ -41,15 +59,17 @@ export class ShopComponent implements OnDestroy {
   readonly banners = computed(() => {
     const seen = new Set<string>();
     return this.content.activeBanners().filter((b) => {
-      const key = [b.imageUrl || '', b.title || '', b.subtitle || '', b.ctaText || '', b.ctaLink || ''].join('|');
+      const key = [b.imageUrl || '', b.mobileImageUrl || '', b.title || '', b.subtitle || '', b.ctaText || '', b.ctaLink || ''].join('|');
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
     });
   });
+  /** Some banner has its own phone artwork (phones then get a square frame). */
+  readonly mobileArt = computed(() => this.banners().some((b) => !!b.mobileImageUrl));
   readonly imageOnly = computed(() =>
     this.banners().length > 0 &&
-    this.banners().every((b) => !!b.imageUrl && !b.title && !b.subtitle && !b.ctaText),
+    this.banners().every((b) => !!(b.imageUrl || b.mobileImageUrl) && !b.title && !b.subtitle && !b.ctaText),
   );
 
   /** The shop sells men's and women's fragrances only. */
@@ -73,7 +93,7 @@ export class ShopComponent implements OnDestroy {
     switch (s) {
       case 'price-asc': sorted.sort((a, b) => effectivePrice(a) - effectivePrice(b)); break;
       case 'price-desc': sorted.sort((a, b) => effectivePrice(b) - effectivePrice(a)); break;
-      case 'name': sorted.sort((a, b) => a.name.localeCompare(b.name)); break;
+      case 'name': sorted.sort((a, b) => displayName(a).localeCompare(displayName(b))); break;
       case 'newest': sorted.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)); break;
       case 'featured': sorted.sort((a, b) => Number(!!b.featured) - Number(!!a.featured)); break;
     }
@@ -100,6 +120,7 @@ export class ShopComponent implements OnDestroy {
 
   constructor() {
     this.seo.page('Kauā Fragrances');
+    this.narrowMq?.addEventListener('change', this.onNarrow);
     // Reset to the first page whenever the filter/search/sort changes.
     effect(() => {
       this.search(); this.category(); this.gender(); this.inStockOnly(); this.sort();
@@ -117,7 +138,10 @@ export class ShopComponent implements OnDestroy {
     }, 5000);
   }
 
-  ngOnDestroy(): void { clearInterval(this.timer); }
+  ngOnDestroy(): void {
+    clearInterval(this.timer);
+    this.narrowMq?.removeEventListener('change', this.onNarrow);
+  }
 
   prev(): void { const n = this.banners().length; this.slide.update((i) => (i - 1 + n) % n); }
   next(): void { const n = this.banners().length; this.slide.update((i) => (i + 1) % n); }
@@ -134,6 +158,8 @@ export class ShopComponent implements OnDestroy {
 
   bannerImg(url?: string): string { return optimizedImage(url, 1600); }
   bannerSrcset(url?: string): string { return imageSrcset(url, [800, 1200, 1600, 2000]); }
+  /** Phone banner art: Cloudinary widths when possible, else the plain URL. */
+  mobileSrcset(url: string): string { return imageSrcset(url, [480, 768, 1080]) || optimizedImage(url, 1080); }
 
   bannerErr(ev: Event): void { (ev.target as HTMLImageElement).style.display = 'none'; }
 

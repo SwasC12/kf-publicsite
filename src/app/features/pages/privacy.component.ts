@@ -1,12 +1,11 @@
 import { Component, inject } from '@angular/core';
-import { RouterLink } from '@angular/router';
 import { SettingsService } from '@core/services/settings.service';
 import { SeoService } from '@core/services/seo.service';
 
 @Component({
   selector: 'app-privacy',
   standalone: true,
-  imports: [RouterLink],
+  imports: [],
   templateUrl: './privacy.component.html',
   styleUrl: './privacy.component.scss',
 })
