@@ -610,23 +610,7 @@ async function handleAdminVerifyUser(request, env) {
   }
 }
 
-function verifyHtml(name, link) {
-  return shell(`
-    <h1 style="font-size:22px;margin:0 0 12px">Confirm your email</h1>
-    <p style="line-height:1.6;color:#3b352f">Hi ${esc(name)}, tap the button below to confirm your email and finish setting up your Kauā Fragrances account.</p>
-    <p style="margin:22px 0">${BTN(link, 'Verify my email')}</p>
-    <p style="line-height:1.6;color:#7d766c;font-size:13px">Button not working? Copy this link into your browser:<br><a href="${esc(link)}" style="color:#3b352f;word-break:break-all">${esc(link)}</a></p>
-    <p style="line-height:1.6;color:#7d766c;font-size:13px">The link works for 24 hours. If you didn't sign up, you can ignore this email.</p>`);
-}
 
-function apologyHtml(name) {
-  return shell(`
-    <h1 style="font-size:22px;margin:0 0 12px">Sorry about that, ${esc(name)}</h1>
-    <p style="line-height:1.6;color:#3b352f">Our verification email went out without its link, so you couldn't finish signing up. That's on us.</p>
-    <p style="line-height:1.6;color:#3b352f">We've verified your account for you. You can sign in and shop right away.</p>
-    <p style="margin:22px 0">${BTN(SITE_URL + '/account', 'Go to my account')}</p>
-    <p style="line-height:1.6;color:#3b352f">Thank you for your patience.<br>Kauā Fragrances</p>`);
-}
 
 function randomTokenHex(bytes) {
   const buf = new Uint8Array(bytes);
@@ -2935,25 +2919,108 @@ function normalizeOrder(o) {
 }
 
 // ---------- templates ----------
-const BTN = (href, label) =>
-  `<a href="${href}" style="background:#141210;color:#ffffff;text-decoration:none;padding:13px 26px;border-radius:999px;font-weight:700;font-size:15px;display:inline-block;letter-spacing:0.02em">${label}</a>`;
+// Email layout: table-based (works in Outlook, Gmail, Apple Mail, phones),
+// inline styles only, hidden preheader for the inbox preview line.
+const EM = {
+  ink: '#141210', body: '#3b352f', muted: '#7d766c', faint: '#a39a8f',
+  line: '#e9e4dc', canvas: '#f4f1ec', card: '#ffffff', accent: '#8c6b3f',
+  font: "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif",
+  serif: "Georgia,'Times New Roman',serif",
+};
 
-function shell(inner) {
-  return `<div style="margin:0;padding:0;background:#f4f3f0">
-    <div style="max-width:600px;margin:0 auto;font-family:'Segoe UI',system-ui,-apple-system,Arial,sans-serif;color:#141210">
-      <div style="background:#ffffff;text-align:center;padding:28px 20px;border-bottom:3px solid #141210">
-        <img src="${SITE_URL}/logo-mark.png" alt="Kauā Fragrances" width="60" height="60" style="object-fit:contain" />
-        <div style="font-weight:800;letter-spacing:5px;font-size:20px;margin-top:8px">KAUĀ&nbsp;FRAGRANCES</div>
-        <div style="font-style:italic;color:#7d766c;font-size:13px;margin-top:3px">one spray to last the day</div>
-      </div>
-      <div style="background:#ffffff;padding:30px 28px">${inner}</div>
-      <div style="text-align:center;color:#9a9086;font-size:12px;padding:20px;line-height:1.7">
-        <a href="${SITE_URL}" style="color:#7d766c;text-decoration:none;font-weight:600">kauafragrances.co.za</a>
-        &nbsp;·&nbsp; hello@kauafragrances.co.za<br/>
-        &copy; ${new Date().getFullYear()} Kauā Fragrances · One spray to last the day
-      </div>
-    </div>
-  </div>`;
+/** Bulletproof button: a padded link styled as a button (no images, no VML needed). */
+const BTN = (href, label) =>
+  `<a href="${href}" target="_blank" style="display:inline-block;background:${EM.ink};color:#ffffff;text-decoration:none;font-family:${EM.font};font-size:15px;font-weight:600;line-height:1;padding:16px 34px;border-radius:6px;letter-spacing:0.02em;mso-padding-alt:0">${label}</a>`;
+
+/** Shared text styles for templates. */
+const T = {
+  h1: `margin:0 0 16px;font-family:${EM.serif};font-size:28px;line-height:1.25;font-weight:400;color:${EM.ink}`,
+  p: `margin:0 0 16px;font-family:${EM.font};font-size:15px;line-height:1.65;color:${EM.body}`,
+  small: `margin:0 0 12px;font-family:${EM.font};font-size:13px;line-height:1.6;color:${EM.muted}`,
+  sign: `margin:28px 0 0;font-family:${EM.font};font-size:15px;line-height:1.6;color:${EM.body}`,
+};
+
+function shell(inner, preheader) {
+  const year = new Date().getFullYear();
+  const pre = preheader
+    ? `<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;color:${EM.canvas};opacity:0">${esc(preheader)}${'&#847;&zwnj;&nbsp;'.repeat(60)}</div>`
+    : '';
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light only"><meta name="supported-color-schemes" content="light"><title>Kauā Fragrances</title></head>
+<body style="margin:0;padding:0;background:${EM.canvas};-webkit-text-size-adjust:100%">
+${pre}
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:${EM.canvas}">
+  <tr><td align="center" style="padding:32px 12px">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px">
+      <tr><td align="center" style="padding:0 0 24px">
+        <a href="${SITE_URL}" target="_blank" style="text-decoration:none">
+          <img src="${SITE_URL}/logo-mark-208.png" width="56" height="56" alt="" style="display:block;margin:0 auto 10px;border:0;width:56px;height:56px">
+          <span style="display:block;font-family:${EM.font};font-size:15px;font-weight:700;letter-spacing:6px;color:${EM.ink}">KAUĀ&nbsp;FRAGRANCES</span>
+        </a>
+      </td></tr>
+      <tr><td style="background:${EM.card};border:1px solid ${EM.line};border-radius:10px;padding:44px 44px 40px" class="kf-card">
+        ${inner}
+      </td></tr>
+      <tr><td align="center" style="padding:28px 24px 8px;font-family:${EM.font};font-size:12px;line-height:1.7;color:${EM.faint}">
+        <p style="margin:0 0 6px;font-family:${EM.serif};font-style:italic;font-size:14px;color:${EM.muted}">One spray to last the day.</p>
+        <p style="margin:0 0 6px"><a href="${SITE_URL}" target="_blank" style="color:${EM.muted};text-decoration:none">kauafragrances.co.za</a>
+          &nbsp;&middot;&nbsp; <a href="mailto:hello@kauafragrances.co.za" style="color:${EM.muted};text-decoration:none">hello@kauafragrances.co.za</a></p>
+        <p style="margin:0">&copy; ${year} Kauā Fragrances. All rights reserved.</p>
+      </td></tr>
+    </table>
+  </td></tr>
+</table>
+<style>@media (max-width:600px){.kf-card{padding:32px 24px 28px !important;border-radius:0 !important}}</style>
+</body></html>`;
+}
+
+/** Divider line inside the card. */
+const HR = `<div style="height:1px;background:${EM.line};margin:28px 0;line-height:1px;font-size:1px">&nbsp;</div>`;
+
+function verifyHtml(name, link) {
+  return shell(`
+    <h1 style="${T.h1}">Confirm your email address</h1>
+    <p style="${T.p}">Hi ${esc(name)},</p>
+    <p style="${T.p}">Thanks for creating an account with Kauā Fragrances. Please confirm that this is your email address so we can keep your account secure and send you updates about your orders.</p>
+    <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:28px 0"><tr><td>${BTN(link, 'Confirm email address')}</td></tr></table>
+    <p style="${T.small}">This link expires in 24 hours. If you didn't create an account, you can safely ignore this email.</p>
+    ${HR}
+    <p style="${T.small}">If the button doesn't work, copy and paste this link into your browser:</p>
+    <p style="margin:0;font-family:${EM.font};font-size:12px;line-height:1.6;word-break:break-all"><a href="${esc(link)}" target="_blank" style="color:${EM.accent};text-decoration:underline">${esc(link)}</a></p>`,
+  'Confirm your email to finish setting up your Kauā Fragrances account.');
+}
+
+function welcomeHtml(name) {
+  const row = (title, text) => `
+    <tr>
+      <td width="22" valign="top" style="padding:3px 12px 14px 0;font-family:${EM.font};font-size:15px;color:${EM.accent}">&#10022;</td>
+      <td valign="top" style="padding:0 0 14px;font-family:${EM.font};font-size:15px;line-height:1.55;color:${EM.body}"><strong style="color:${EM.ink}">${title}</strong><br>${text}</td>
+    </tr>`;
+  return shell(`
+    <h1 style="${T.h1}">Welcome to Kauā, ${esc(name)}</h1>
+    <p style="${T.p}">We're so glad you're here. Your account is ready, and everything you need is in one place.</p>
+    <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:24px 0 8px">
+      ${row('Faster checkout', 'Your details are saved, so ordering takes seconds.')}
+      ${row('Order tracking', 'Follow every order from mixing to your door.')}
+      ${row('Saved favourites', 'Keep a list of the scents you love for later.')}
+    </table>
+    <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:20px 0 8px"><tr><td>${BTN(SITE_URL, 'Explore the collection')}</td></tr></table>
+    ${HR}
+    <p style="${T.small}">Questions about a scent, an order or delivery? Simply reply to this email and our team will help.</p>
+    <p style="${T.sign}">Warm regards,<br><strong style="color:${EM.ink}">The Kauā Fragrances team</strong></p>`,
+  'Your account is ready. Discover long-lasting fragrances made to last the day.');
+}
+
+function apologyHtml(name) {
+  return shell(`
+    <h1 style="${T.h1}">Your account is ready</h1>
+    <p style="${T.p}">Hi ${esc(name)},</p>
+    <p style="${T.p}">We owe you an apology. The verification email we sent when you signed up was missing its confirmation link, so you weren't able to finish setting up your account.</p>
+    <p style="${T.p}">We've fixed the problem and verified your account for you. There's nothing more you need to do: you can sign in and shop right away.</p>
+    <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:28px 0"><tr><td>${BTN(SITE_URL + '/account', 'Sign in to my account')}</td></tr></table>
+    ${HR}
+    <p style="${T.small}">Thank you for your patience. If anything still isn't working, reply to this email and we'll sort it out personally.</p>
+    <p style="${T.sign}">Kind regards,<br><strong style="color:${EM.ink}">The Kauā Fragrances team</strong></p>`,
+  "Sorry about the missing link. We've verified your account for you.");
 }
 
 function restockHtml(product) {
@@ -3005,13 +3072,6 @@ function resetHtml(link) {
     <p style="line-height:1.6;color:#7d766c;font-size:13px">If you didn't request this, you can ignore this email — your password won't change.</p>`);
 }
 
-function welcomeHtml(name) {
-  return shell(`
-    <h1 style="font-size:22px;margin:0 0 12px">Welcome, ${esc(name)} 🖤</h1>
-    <p style="line-height:1.6;color:#3b352f">Thanks for creating an account at Kauā Fragrances. You can now check out faster and track your orders.</p>
-    <p style="line-height:1.6;color:#3b352f">long-lasting and beautifully made — one spray to last the day.</p>
-    <p style="margin-top:20px">${BTN(SITE_URL, 'Browse fragrances')}</p>`);
-}
 
 function itemsTableHtml(order) {
   const rows = (order.items || []).map((i) =>
