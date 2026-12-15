@@ -98,37 +98,28 @@ export class AuthService {
    * (e.g. a domain not on the Firebase authorised list) the plain link is sent.
    */
   private async sendVerification(u: User): Promise<void> {
-    const m = await fbAuth();
     const toCheckout = location.pathname.startsWith('/checkout') ||
       new URLSearchParams(location.search).get('return') === '/checkout';
     const back = toCheckout ? '/checkout' : '/account';
-    // Our Worker sends the email (SES, our own template with a real button).
-    // Firebase's built-in mailer is only the fallback if the Worker can't.
+    // Only our Worker sends this email (SES, our own template with a real
+    // button). There is deliberately no Firebase fallback: Firebase's template
+    // arrived without a link, which left new customers stuck.
+    let res: Response;
     try {
-      const res = await fetch('/api/request-verification', {
+      res = await fetch('/api/request-verification', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (await u.getIdToken()) },
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (await u.getIdToken(true)) },
         body: JSON.stringify({ next: back }),
       });
-      if (res.ok) return;
-      if (res.status === 429 || res.status === 401) {
-        const data = await res.json().catch(() => ({}));
-        this.error.set(data?.error || 'Please wait a minute before asking again.');
-        throw new Error('verification-throttled');
-      }
-    } catch (e: any) {
-      if (e?.message === 'verification-throttled') throw e;
-      /* network / worker down: fall back to Firebase below */
+    } catch {
+      this.error.set('Could not reach the shop to send your verification email. Check your connection and tap “Resend”.');
+      throw new Error('verification-network');
     }
-    try {
-      await m.sendEmailVerification(u, { url: location.origin + back });
-    } catch (e: any) {
-      if (String(e?.code || '').includes('too-many-requests')) {
-        this.error.set('We just sent you a link — please wait a minute before asking again.');
-        throw e;
-      }
-      await m.sendEmailVerification(u);
-    }
+    if (res.ok) return;
+    const data = await res.json().catch(() => ({} as any));
+    console.error('request-verification failed', res.status, data);
+    this.error.set((data?.error || 'Could not send the verification email.') + (data?.ref ? ' (ref ' + data.ref + ')' : ''));
+    throw new Error('verification-failed');
   }
 
   /** Re-read the user record (e.g. after clicking the verification link). */

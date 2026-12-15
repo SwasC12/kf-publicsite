@@ -490,7 +490,7 @@ const VERIFY_TTL_MS = 24 * 60 * 60 * 1000;
 /** POST /api/request-verification: signed-in customer asks for a verification email. */
 async function handleRequestVerification(request, env) {
   if (!env.FIREBASE_SERVICE_ACCOUNT || !emailConfigured(env)) {
-    return json({ error: "Verification email is temporarily unavailable." }, 503);
+    return json({ error: "Verification email is temporarily unavailable (" + (!env.FIREBASE_SERVICE_ACCOUNT ? "service account" : "email") + " not configured)." }, 503);
   }
   if (!rateLimit("verifyreq:" + clientIp(request), 8, 3600000)) {
     return json({ error: "Too many requests. Please try again later." }, 429);
@@ -528,7 +528,14 @@ async function handleRequestVerification(request, env) {
     return json({ ok: true });
   } catch (e) {
     if (e && e.code === "EMAIL_LIMIT") return json({ error: "Email is busy right now. Please try again in a little while." }, 429);
-    return json({ error: "Could not send the verification email. Please try again shortly." }, 502);
+    // Keep the real reason so it can be diagnosed (Firestore: verificationErrors/{ref}).
+    const ref = randomTokenHex(4);
+    const reason = String((e && (e.code ? e.code + ": " : "") + (e.message || e)) || "unknown").slice(0, 500);
+    console.error("request-verification failed", ref, reason);
+    try {
+      await new Firestore(env).patch("verificationErrors/" + ref, { at: Date.now(), uid: user.localId, email: email, reason: reason });
+    } catch (e2) { /* best effort */ }
+    return json({ error: "Could not send the verification email (" + reason.slice(0, 160) + "). Please try again shortly.", ref: ref }, 502);
   }
 }
 
