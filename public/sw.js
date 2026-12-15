@@ -1,7 +1,7 @@
 // Kauā Fragrances service worker — enables install + basic offline.
 // Only same-origin GETs are handled; Firebase/Google/font requests pass through
 // untouched so realtime data and auth are never cached.
-const CACHE = 'kaua-v3';
+const CACHE = 'kaua-v4';
 // Content-hashed build files never change under the same name.
 const HASHED = /-[A-Z0-9]{8}\.(?:js|mjs|css|woff2?|png|jpe?g|webp|svg)$/;
 const CORE = [
@@ -28,12 +28,15 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return; // never touch Firebase/fonts/etc.
+  if (url.pathname.indexOf('/api/') === 0) return; // API responses are never cached
 
   // SPA navigations: try network, fall back to cached shell when offline.
   if (req.mode === 'navigate') {
     event.respondWith(
       fetch(req).then((res) => {
-        caches.open(CACHE).then((c) => c.put('/', res.clone())).catch(() => {});
+        // only a good HTML page may become the offline shell (not an error page or a token page)
+        const type = (res && res.headers.get('Content-Type')) || '';
+        if (res && res.ok && type.indexOf('text/html') !== -1) caches.open(CACHE).then((c) => c.put('/', res.clone())).catch(() => {});
         return res;
       }).catch(() => caches.match('/').then((r) => r || caches.match('/index.html'))),
     );

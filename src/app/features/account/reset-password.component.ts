@@ -19,7 +19,11 @@ export class ResetPasswordComponent {
   readonly error = signal<string | null>(null);
   readonly done = signal(false);
 
-  constructor() { inject(SeoService).page('Reset password'); }
+  constructor() {
+    inject(SeoService).page('Reset password');
+    // the token has been read: take it out of the address bar and the browser history
+    try { if (this.token) history.replaceState(null, '', location.pathname); } catch { /* ignore */ }
+  }
 
   async submit(): Promise<void> {
     if (this.busy()) return;

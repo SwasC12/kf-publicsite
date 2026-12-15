@@ -73,7 +73,17 @@ globalThis.fetch = async function (input, opts = {}) {
   const url = String(input);
   if (url.includes('oauth2.googleapis.com/token')) return json({ access_token: 'tok', expires_in: 3600 });
   if (url.includes('identitytoolkit.googleapis.com')) {
-    const tok = JSON.parse(opts.body || '{}').idToken;
+    const reqBody = JSON.parse(opts.body || '{}');
+    if (Array.isArray(reqBody.localId)) {
+      // account records for the newsletter's verified-email check: auth email = profile email, unless overridden
+      const authOverride = { x1: { email: 'attacker@example.com', emailVerified: true }, x2: { email: 'unver@example.com', emailVerified: false } };
+      return json({ users: reqBody.localId.map((id) => {
+        const d = store.get('customers/' + id);
+        const profile = d ? decFields(d.fields).email : '';
+        return Object.assign({ localId: id, email: String(profile || '').toLowerCase(), emailVerified: true }, authOverride[id] || {});
+      }) });
+    }
+    const tok = reqBody.idToken;
     if (tok === 'admin-token') return json({ users: [{ localId: 'admin1', email: 'owner@example.com' }] });
     if (tok === 'ann-token') return json({ users: [{ localId: 'c1', email: 'ann@example.com' }] });
     return json({ error: { message: 'INVALID_ID_TOKEN' } }, 400);
@@ -239,6 +249,9 @@ put('customers/c2', { name: 'Bob', email: 'bob@example.com', newsletter: false }
 put('customers/c3', { name: 'Cara', email: 'cara@example.com' });
 put('customers/c4', { name: 'Dup', email: 'ANN@example.com', newsletter: true });
 put('customers/c5', { name: 'Eve', email: 'eve@example.com', newsletter: true });
+// abuse cases: a profile that claims someone else's address, and an unverified account. Neither may be mailed.
+put('customers/x1', { name: 'Mallory', email: 'victim@example.com', newsletter: true });
+put('customers/x2', { name: 'Unverified', email: 'unver@example.com', newsletter: true });
 put('newsletters/n1', {
   subject: 'News for {{customer.firstName}}', preheader: 'New scents', status: 'draft',
   blocks: [{ id: 'h', type: 'heading', text: 'Hello {{customer.firstName}}' }, { id: 'p', type: 'products', products: [{ name: 'Velvet Oud', price: 'R450', imageUrl: 'https://img.example/v.png', url: 'https://kauafragrances.co.za/product/p1' }] }],
@@ -287,7 +300,10 @@ const who = unsubUrl && unsubUrl.includes(Buffer.from('c1').toString('base64url'
 r = await call(unsubPath, null, {}, 'HEAD');
 check('unsubscribe: HEAD changes nothing', r.res.status === 200 && get(who).newsletter === true);
 r = await call(unsubPath, null, {}, 'GET');
-check('unsubscribe: GET sets newsletter=false and shows the page', r.res.status === 200 && get(who).newsletter === false &&
+check('unsubscribe: GET only asks for confirmation (a link scanner cannot unsubscribe anyone)', r.res.status === 200 && get(who).newsletter === true &&
+  /name="confirm"/.test(r.text) && /Yes, unsubscribe me/.test(r.text), r.text.slice(0, 200));
+r = await call(unsubPath, 'confirm=1', { 'Content-Type': 'application/x-www-form-urlencoded', Origin: 'https://kauafragrances.co.za' }, 'POST');
+check('unsubscribe: confirm button sets newsletter=false and shows the page', r.res.status === 200 && get(who).newsletter === false &&
   /You&#39;re unsubscribed/.test(r.text) && /text\/html/.test(r.res.headers.get('Content-Type')), r.text.slice(0, 200));
 check('unsubscribe: writes only keys the customer rules allow', JSON.stringify(Object.keys(patches.at(-1).body).sort()) === '["newsletter","newsletterAt"]', patches.at(-1));
 r = await call(unsubPath, 'resubscribe=1', { 'Content-Type': 'application/x-www-form-urlencoded', Origin: 'https://kauafragrances.co.za' }, 'POST');
@@ -364,8 +380,30 @@ check('daily cap: send blocked with a clear message', r.res.status === 429 && se
 check('daily cap: counted reservation rolled back', get(DAY).count === 300 && get(MONTH).count === 300, [get(DAY), get(MONTH)]);
 check('daily cap: counters/email-blocked recorded', get('counters/email-blocked') && get('counters/email-blocked').at > 0 &&
   /Daily email limit reached \(300\)/.test(get('counters/email-blocked').reason), get('counters/email-blocked'));
+store.delete('welcomeSent/c1');
 r = await call('/api/send-email', { type: 'welcome', to: 'ann@example.com', name: 'Ann' }, { Authorization: 'Bearer ann-token' });
 check('daily cap: applies to every email (welcome too)', r.res.status === 429 && ses.length === 0, r.data);
+
+// welcome mail is optional: it cannot use the last quarter of the day (kept for receipts), and only goes out once per account
+put(DAY, { count: 240 });
+put(MONTH, { count: 240 });
+store.delete('welcomeSent/c1');
+ses = [];
+r = await call('/api/send-email', { type: 'welcome', to: 'ann@example.com', name: 'Ann' }, { Authorization: 'Bearer ann-token' });
+check('reserve: welcome refused inside the receipts reserve', r.res.status === 429 && ses.length === 0, r.data);
+r = await call('/api/send-email', statusMail, admin);
+check('reserve: an order mail still goes out in the same spot', r.res.status === 200 && ses.length === 1, r.data);
+put(DAY, { count: 10 });
+put(MONTH, { count: 10 });
+store.delete('welcomeSent/c1');
+ses = [];
+r = await call('/api/send-email', { type: 'welcome', to: 'ann@example.com', name: 'Ann' }, { Authorization: 'Bearer ann-token' });
+r = await call('/api/send-email', { type: 'welcome', to: 'ann@example.com', name: 'Ann' }, { Authorization: 'Bearer ann-token' });
+check('welcome: sent once per account, the repeat is a no-op', ses.length === 1, ses.length);
+// back to the state the following spend-guard tests expect
+put(DAY, { count: 300 });
+put(MONTH, { count: 300 });
+ses = [];
 r = await call('/api/send-email', statusMail, admin, 'POST', Object.assign({}, env, { EMAIL_DAILY_LIMIT: '301' }));
 check('daily cap: EMAIL_DAILY_LIMIT raises it', r.res.status === 200 && ses.length === 1 && get(DAY).count === 301, r.data);
 put(DAY, { count: 1000 });

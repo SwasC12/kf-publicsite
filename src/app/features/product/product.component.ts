@@ -2,7 +2,7 @@ import { Component, DestroyRef, ElementRef, computed, effect, inject, signal, vi
 import { FormsModule } from '@angular/forms';
 import { RouterLink, ActivatedRoute } from '@angular/router';
 import { toSignal } from '@angular/core/rxjs-interop';
-import { addDoc, collection } from 'firebase/firestore/lite';
+import { doc, setDoc } from 'firebase/firestore/lite';
 import { getDb } from '@core/firebase/firebase';
 import { ProductsService } from '@core/services/products.service';
 import { CartService } from '@core/services/cart.service';
@@ -172,12 +172,15 @@ export class ProductComponent {
     if (!email) return;
     this.notifying.set(true);
     try {
-      await addDoc(collection(getDb(), 'restockRequests'), {
+      // id = product + email: asking twice cannot create a second request (see firestore.rules)
+      await setDoc(doc(getDb(), 'restockRequests', p.id + '__' + email.toLowerCase()), {
         productId: p.id, productName: p.name, email, createdAt: Date.now(), notified: false,
       });
       this.notified.set(true);
-    } catch {
-      /* ignore — keep form */
+    } catch (e) {
+      // permission-denied on a repeat request means it is already recorded
+      if ((e as { code?: string })?.code === 'permission-denied') this.notified.set(true);
+      /* otherwise keep the form */
     } finally {
       this.notifying.set(false);
     }

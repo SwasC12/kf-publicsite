@@ -193,7 +193,7 @@ export class ShopComponent implements OnDestroy {
   cta(link?: string): void {
     const l = (link || '').trim();
     if (!l || l.startsWith('#')) { this.scrollToShop(); return; }
-    if (l.startsWith('http')) { window.open(l, '_blank'); return; }
+    if (/^https?:\/\//i.test(l)) { window.open(l, '_blank', 'noopener,noreferrer'); return; }
     this.router.navigateByUrl(l);
   }
   scrollToShop(): void { document.getElementById('shop')?.scrollIntoView({ behavior: 'smooth' }); }

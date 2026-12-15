@@ -1,0 +1,16 @@
+
+/* Newsletter popup: small card in the corner, never covers the page */
+.nl-pop {
+  position: fixed; z-index: 60; right: 16px; bottom: 16px; width: min(360px, calc(100vw - 32px));
+  background: var(--surface); color: var(--ink); border: 1px solid var(--line-strong); border-top: 3px solid var(--ink);
+  border-radius: 14px; padding: 20px 20px 18px; box-shadow: 0 12px 40px rgba(20, 18, 16, 0.22);
+}
+.nl-x { position: absolute; top: 6px; right: 10px; background: none; border: 0; font-size: 26px; line-height: 1; color: var(--ink-dim); cursor: pointer; padding: 6px; }
+.nl-title { margin: 0 24px 6px 0; font-weight: 800; font-size: 17px; }
+.nl-text { margin: 0; color: var(--ink-2); font-size: 14px; line-height: 1.5; }
+.nl-err { margin: 8px 0 0; color: var(--danger); font-size: 13px; }
+.nl-actions { display: flex; gap: 10px; align-items: center; margin-top: 14px; flex-wrap: wrap; }
+.nl-go { background: var(--ink); color: #fff; border: 0; border-radius: 999px; padding: 11px 20px; font: inherit; font-size: 14px; font-weight: 700; cursor: pointer; }
+.nl-go:disabled { opacity: 0.6; cursor: default; }
+.nl-no { background: none; border: 0; color: var(--ink-dim); font: inherit; font-size: 14px; cursor: pointer; padding: 10px 6px; text-decoration: underline; }
+@media (max-width: 600px) { .nl-pop { bottom: 84px; } }

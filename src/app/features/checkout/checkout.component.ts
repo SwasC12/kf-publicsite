@@ -208,7 +208,7 @@ export class CheckoutComponent {
       this.referral.trim(),
     );
     const redirect = this.orders.redirectUrl();
-    if (order && redirect) {
+    if (order && redirect && /^https:\/\//i.test(redirect)) {
       void this.cust.refresh();
       // Keep the cart until the payment is confirmed. If Yoco fails or the
       // customer cancels, their items are still there to try again.

@@ -117,6 +117,24 @@
       <p class="footer-sub">&copy; {{ year }} Kauā Fragrances · Secure card payments by Yoco</p>
     </footer>
 
+    @if (nlPopup()) {
+      <div class="nl-pop" role="dialog" aria-labelledby="nl-title" aria-modal="false">
+        <button type="button" class="nl-x" (click)="closeNewsletter()" aria-label="Close">&times;</button>
+        @if (nlDone()) {
+          <p class="nl-title" id="nl-title">You're on the list</p>
+          <p class="nl-text">Thank you! We'll let you know about new scents and offers.</p>
+        } @else {
+          <p class="nl-title" id="nl-title">Join our newsletter</p>
+          <p class="nl-text">New scents, restocks and offers, straight to your inbox. No spam, unsubscribe any time.</p>
+          @if (nlFailed()) { <p class="nl-err">Couldn't save that just now. Please try again.</p> }
+          <div class="nl-actions">
+            <button type="button" class="nl-go" (click)="joinNewsletter()" [disabled]="nlBusy()">{{ auth.isLoggedIn() ? 'Subscribe' : 'Sign up & subscribe' }}</button>
+            <button type="button" class="nl-no" (click)="closeNewsletter()">Not now</button>
+          </div>
+        }
+      </div>
+    }
+
     @if (toast(); as t) {
       <a class="cart-toast" routerLink="/cart" role="status" aria-live="polite">
         <app-icon name="check-circle" [size]="18" /> <span class="toast-text">{{ t }} added to cart</span> <span class="toast-cta">View cart</span>

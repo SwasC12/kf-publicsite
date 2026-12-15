@@ -73,6 +73,11 @@ export class AccountComponent {
   price = formatPrice;
 
   constructor() {
+    // Arriving from the newsletter popup: open the sign-up form with the newsletter box ticked.
+    if (this.route.snapshot.queryParamMap.get('join') === 'newsletter' && !this.auth.isLoggedIn()) {
+      this.mode.set('up');
+      this.newsletter = true;
+    }
     effect(() => {
       const p = this.cust.profile();
       if (p) {

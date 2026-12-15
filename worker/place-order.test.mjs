@@ -502,7 +502,10 @@ check('once: second use by email rejected', o.res.status === 400 && /already use
   // Order history is read inside the transaction; the promotion list is deliberately
   // read outside it (so checkouts don't lock every active promotion).
   const hist = queries.filter((q) => q.structuredQuery.from[0].collectionId === 'orders');
-  check('once: history read inside the transaction', hist.length > 0 && hist.every((q) => q.transaction === 'tx1'), hist.map((q) => q.transaction));
+  // The one read allowed outside the transaction is the 'open unpaid orders' guard at the start of placement.
+  const outside = hist.filter((q) => !q.transaction);
+  const inside = hist.filter((q) => q.transaction);
+  check('once: history read inside the transaction', inside.length > 0 && inside.every((q) => q.transaction === 'tx1') && outside.length <= 1, hist.map((q) => q.transaction));
   check('placement: promotion list read without locking', queries.filter((q) => q.structuredQuery.from[0].collectionId === 'promotions').every((q) => !q.transaction));
 }
 o = await order('ONCE', [{ productId: 'p1', qty: 1 }], { email: 'USED@example.com' });
@@ -661,22 +664,22 @@ check('gift: promotion counted', getDoc('promotions/gift1').usedCount === 1 && r
 const giftOrderId = o.data.order.id;
 const aged = store.get('orders/' + giftOrderId);
 aged.fields.createdAt = enc(Date.now() - 3600000);
-yocoStatus = 'created'; patches = [];
+yocoStatus = 'created'; patches = []; commits = [];
 let waited = null;
 await worker.scheduled({}, env, { waitUntil: (p) => { waited = p; } });
 await waited;
 let saved = getDoc('orders/' + giftOrderId);
 check('expiry: order cancelled, promotion released', saved.status === 'cancelled' && saved.promotionCounted === false && getDoc('promotions/gift1').usedCount === 0, saved);
 check('expiry: usage + redemption released', getDoc('promoUsage/gift1__' + saved.promotionKey).count === 0 && getDoc(redemptionsFor(giftOrderId)[0]).released === true);
-check('expiry: gift stock restored', patches.some((x) => x.url.includes('/products/p4') && x.body.fields.stockQty && x.body.fields.stockQty.integerValue === '4'), patches.map((x) => x.url));
+check('expiry: gift stock restored (transactionally)', commits.some((c) => c.writes.some((w) => w.update && w.update.name.endsWith('products/p4') && w.update.fields.stockQty && w.update.fields.stockQty.integerValue === '4')));
 // Late payment revives it: the promotion use is taken again.
-yocoStatus = 'completed'; patches = [];
+yocoStatus = 'completed'; patches = []; commits = [];
 res = await worker.fetch(request('/api/confirm-payment', { orderId: giftOrderId }, freshIp()), env);
 data = await res.json();
 saved = getDoc('orders/' + giftOrderId);
 check('late payment: order revived and paid', data.status === 'paid' && saved.status === 'paid' && saved.promotionCounted === true, data);
 check('late payment: promotion re-taken', getDoc('promotions/gift1').usedCount === 1 && getDoc('promoUsage/gift1__' + saved.promotionKey).count === 1 && getDoc(redemptionsFor(giftOrderId)[0]).released === false);
-check('late payment: gift stock re-taken', patches.some((x) => x.url.includes('/products/p4') && x.body.fields.stockQty && x.body.fields.stockQty.integerValue === '2'), patches.map((x) => x.url));
+check('late payment: gift stock re-taken (transactionally)', commits.some((c) => c.writes.some((w) => w.update && w.update.name.endsWith('products/p4') && w.update.fields.stockQty && w.update.fields.stockQty.integerValue === '2')));
 // Gift out of stock: the promotion gives nothing, so it isn't applied.
 products.p4.stockQty = { integerValue: '0' };
 q = await quote([{ productId: 'p3', sizeKey: 'size100', qty: 1 }]);

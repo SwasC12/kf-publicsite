@@ -1,10 +1,11 @@
 import { Component, ElementRef, NgZone, effect, inject, signal, viewChild } from '@angular/core';
-import { RouterOutlet, RouterLink, RouterLinkActive } from '@angular/router';
+import { Router, RouterOutlet, RouterLink, RouterLinkActive } from '@angular/router';
 import { CartService } from '@core/services/cart.service';
 import { ContentService } from '@core/services/content.service';
 import { SettingsService } from '@core/services/settings.service';
 import { AuthService } from '@core/services/auth.service';
 import { FavoritesService } from '@core/services/favorites.service';
+import { CustomerService } from '@core/services/customer.service';
 import { IconComponent } from '@shared/components/icon/icon.component';
 
 @Component({
@@ -20,6 +21,8 @@ export class AppComponent {
   readonly settings = inject(SettingsService);
   readonly auth = inject(AuthService);
   readonly fav = inject(FavoritesService);
+  private readonly cust = inject(CustomerService);
+  private readonly router = inject(Router);
   readonly year = new Date().getFullYear();
   readonly toast = signal<string | null>(null);
   readonly menuOpen = signal(false);
@@ -50,6 +53,53 @@ export class AppComponent {
       document.body.style.overflow = this.menuOpen() ? 'hidden' : '';
     });
     this.watchScrollForFab();
+    this.scheduleNewsletterPopup();
+  }
+
+  // ---- Newsletter popup: once, a few seconds in, never on checkout pages, remembered when dismissed ----
+  readonly nlPopup = signal(false);
+  readonly nlBusy = signal(false);
+  readonly nlDone = signal(false);
+  readonly nlFailed = signal(false);
+  private static readonly NL_KEY = 'kf.nlpopup.v1';
+  private static readonly NL_QUIET_PATHS = ['/checkout', '/account', '/cart', '/reset-password', '/order-confirmed', '/track'];
+
+  private nlSnoozed(): boolean {
+    try {
+      const at = Number(localStorage.getItem(AppComponent.NL_KEY) || 0);
+      return !!at && Date.now() - at < 45 * 86400000;
+    } catch { return false; }
+  }
+  private nlRemember(): void {
+    try { localStorage.setItem(AppComponent.NL_KEY, String(Date.now())); } catch { /* ignore */ }
+  }
+  private scheduleNewsletterPopup(): void {
+    if (this.nlSnoozed()) return;
+    setTimeout(() => {
+      const path = location.pathname;
+      if (this.nlSnoozed() || this.menuOpen() || AppComponent.NL_QUIET_PATHS.some((p) => path.indexOf(p) === 0)) return;
+      // Signed-in customers who already subscribed never see it.
+      if (this.auth.isLoggedIn() && this.cust.profile()?.newsletter === true) return;
+      this.nlPopup.set(true);
+    }, 8000);
+  }
+  closeNewsletter(): void {
+    this.nlPopup.set(false);
+    this.nlRemember();
+  }
+  /** Signed-in: subscribe in one tap. Guests: go to sign-up with the box ticked (newsletters go to verified accounts). */
+  async joinNewsletter(): Promise<void> {
+    if (!this.auth.isLoggedIn()) {
+      this.closeNewsletter();
+      void this.router.navigate(['/account'], { queryParams: { join: 'newsletter' } });
+      return;
+    }
+    this.nlBusy.set(true);
+    this.nlFailed.set(false);
+    const ok = await this.cust.setNewsletter(true);
+    this.nlBusy.set(false);
+    if (ok) { this.nlDone.set(true); this.nlRemember(); setTimeout(() => this.nlPopup.set(false), 2200); }
+    else this.nlFailed.set(true);
   }
 
   /** WhatsApp button: tucked away while scrolling down (reading), back on scroll up. */

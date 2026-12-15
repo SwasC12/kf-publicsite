@@ -166,6 +166,11 @@ async function edgeLimit(env, key) {
 
 const rateBuckets = new Map();
 
+/** Ids that end up in Firestore paths must be plain tokens: no slashes, dots or traversal. */
+function safeId(v) {
+  return /^[A-Za-z0-9_-]{1,64}$/.test(String(v || ""));
+}
+
 function clientIp(request) {
   return request.headers.get("CF-Connecting-IP") ||
     (request.headers.get("X-Forwarded-For") || "").split(",")[0].trim() || "unknown";
@@ -202,7 +207,7 @@ async function verifyIdToken(env, idToken) {
 
 async function adminAuthorized(request, env) {
   const key = request.headers.get("x-admin-key") || "";
-  if (env.ADMIN_API_KEY && key === env.ADMIN_API_KEY) return true;
+  if (env.ADMIN_API_KEY && key && safeEqual(key, String(env.ADMIN_API_KEY))) return true;
   const auth = request.headers.get("Authorization") || "";
   if (auth.indexOf("Bearer ") === 0 && env.ADMIN_UID) {
     const user = await verifyIdToken(env, auth.slice(7));
@@ -241,7 +246,7 @@ async function handleCloudinarySign(request, env) {
     return json({ error: "The CLOUDINARY_API_KEY secret doesn't look like an API key (it should be only digits). Check it isn't the API secret." }, 500);
   }
   let body;
-  try { body = await request.json(); } catch (e) { body = {}; }
+  try { body = (await request.json()) || {}; } catch (e) { body = {}; }
   const folder = String(body.folder || "kaua/products");
   if (!/^kaua(\/[a-z0-9_-]{1,40}){0,3}$/i.test(folder)) return json({ error: "Bad folder" }, 400);
   const preset = String(body.uploadPreset || "kaua_unsigned");
@@ -296,10 +301,14 @@ async function handleSend(request, env) {
       return json({ error: "Recipient does not match the signed-in account" }, 403);
     }
     try {
+      // One welcome per account: a script cannot use sign-ups to burn the email budget.
+      const wfs = new Firestore(env);
+      if (await wfs.get("welcomeSent/" + user.localId)) return json({ ok: true });
+      await wfs.patch("welcomeSent/" + user.localId, { at: Date.now() });
       const mail = await composeEmail(env, "welcome",
         Object.assign(baseVars(SITE_URL), { customer: { name: name, firstName: name.split(" ")[0], email: to } }),
         { subject: "Welcome to Kauā Fragrances", html: welcomeHtml(name) });
-      await sendEmail(env, Object.assign({ from: FROM_HELLO, to, replyTo: "hello@kauafragrances.co.za" }, mail));
+      await sendEmail(env, Object.assign({ from: FROM_HELLO, to, replyTo: "hello@kauafragrances.co.za" }, mail), undefined, { optional: true });
       return json({ ok: true });
     } catch (e) {
       return sendFailed(e);
@@ -383,7 +392,7 @@ async function handleRequestPasswordReset(request, env) {
     return json({ error: "Too many reset requests. Please try again later." }, 429);
   }
   let body;
-  try { body = await request.json(); } catch { return json({ error: "Bad request" }, 400); }
+  try { body = (await request.json()) || {}; } catch { return json({ error: "Bad request" }, 400); }
   const email = String(body.email || "").trim().toLowerCase().slice(0, 200);
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
     return json({ ok: true });
@@ -394,6 +403,11 @@ async function handleRequestPasswordReset(request, env) {
     const fs = new Firestore(env);
     const user = await fs.getUserByEmail(email);
     if (!user || !user.localId) return json({ ok: true });
+
+    // Throttle per address in Firestore (the in-memory limit only sees one Worker instance):
+    // at most 3 links an hour and one every 2 minutes, however many IPs the requests come from.
+    const recent = (await fs.query("passwordResets", "email", "EQUAL", email, 10)).filter(function (r) { return Date.now() - Number(r.createdAt || 0) < 3600000; });
+    if (recent.length >= 3 || recent.some(function (r) { return Date.now() - Number(r.createdAt || 0) < 120000; })) return json({ ok: true });
 
     const token = randomTokenHex(32);
     const hash = await sha256Hex(token);
@@ -415,7 +429,7 @@ async function handleRequestPasswordReset(request, env) {
       from: FROM_HELLO,
       to: email,
       replyTo: "hello@kauafragrances.co.za",
-    }, mail));
+    }, mail), undefined, { optional: true });
     return json({ ok: true });
   } catch (e) {
     return json({ ok: true });
@@ -430,7 +444,7 @@ async function handleResetPassword(request, env) {
     return json({ error: "Too many attempts. Please wait a minute." }, 429);
   }
   let body;
-  try { body = await request.json(); } catch { return json({ error: "Bad request" }, 400); }
+  try { body = (await request.json()) || {}; } catch { return json({ error: "Bad request" }, 400); }
   const token = String(body.token || "").trim().toLowerCase();
   const password = String(body.password || "");
   if (!/^[a-f0-9]{64}$/.test(token)) {
@@ -606,25 +620,56 @@ function isPaidLike(status) {
   return PAID_LIKE.indexOf(String(status || "")) >= 0;
 }
 
+/**
+ * Change one order line's stock by +qty (put back) or -qty (take again), safely.
+ * The product is read and written inside a transaction guarded by its updateTime, so a
+ * sale that lands at the same moment cannot be overwritten (and is retried if it collides).
+ * Returns "ok", "short" (took what there was, not enough), or "missing".
+ */
+async function adjustStock(fs, item, direction) {
+  const qty = Number(item.qty) || 0;
+  let lastErr;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const tx = await fs.begin();
+      const doc = await fs.get("products/" + item.productId, tx);
+      if (!doc) return "missing";
+      let fields = null;
+      let result = "ok";
+      const sized = item.sizeKey && doc.data.sizes && doc.data.sizes[item.sizeKey];
+      const apply = function (have) {
+        if (direction > 0) return have + qty;
+        if (have < qty) result = "short";
+        return Math.max(0, have - qty);
+      };
+      if (sized) {
+        if (doc.data.sizes[item.sizeKey].stockQty != null) {
+          const sizes = JSON.parse(JSON.stringify(doc.data.sizes));
+          const size = sizes[item.sizeKey];
+          size.stockQty = apply(Number(size.stockQty));
+          size.inStock = size.stockQty > 0;
+          fields = { sizes: sizes };
+        }
+      } else if (doc.data.stockQty != null) {
+        const next = apply(Number(doc.data.stockQty));
+        fields = { stockQty: next, inStock: next > 0 };
+      }
+      if (!fields) return "ok";
+      await fs.commit(tx, [{
+        update: { name: fs.docRoot + "/products/" + item.productId, fields: mapFields(fields) },
+        updateMask: { fieldPaths: Object.keys(fields) },
+        currentDocument: { updateTime: doc.updateTime },
+      }]);
+      return result;
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr;
+}
+
 /** Put an order's stock back. Best effort, item by item. */
 async function restoreStock(fs, order) {
   for (const item of order.items || []) {
-    try {
-      const doc = await fs.get("products/" + item.productId);
-      if (!doc) continue;
-      if (item.sizeKey && doc.data.sizes && doc.data.sizes[item.sizeKey]) {
-        const sizes = JSON.parse(JSON.stringify(doc.data.sizes));
-        const size = sizes[item.sizeKey];
-        if (size.stockQty != null) size.stockQty = Number(size.stockQty) + Number(item.qty);
-        size.inStock = true;
-        await fs.patch("products/" + item.productId, { sizes: sizes });
-      } else if (doc.data.stockQty != null) {
-        await fs.patch("products/" + item.productId, {
-          stockQty: Number(doc.data.stockQty) + Number(item.qty),
-          inStock: true,
-        });
-      }
-    } catch (e) { /* keep going */ }
+    try { await adjustStock(fs, item, +1); } catch (e) { /* keep going */ }
   }
 }
 
@@ -632,28 +677,11 @@ async function restoreStock(fs, order) {
 async function retakeStock(fs, order) {
   const short = [];
   for (const item of order.items || []) {
+    const label = (item.name || item.productId) + (item.sizeKey && item.size ? " (" + item.size + ")" : "");
     try {
-      const doc = await fs.get("products/" + item.productId);
-      if (!doc) { short.push(item.name || item.productId); continue; }
-      if (item.sizeKey && doc.data.sizes && doc.data.sizes[item.sizeKey]) {
-        const sizes = JSON.parse(JSON.stringify(doc.data.sizes));
-        const size = sizes[item.sizeKey];
-        if (size.stockQty != null) {
-          const have = Number(size.stockQty);
-          if (have < Number(item.qty)) short.push((item.name || item.productId) + (item.size ? " (" + item.size + ")" : ""));
-          size.stockQty = Math.max(0, have - Number(item.qty));
-          if (size.stockQty <= 0) size.inStock = false;
-          await fs.patch("products/" + item.productId, { sizes: sizes });
-        }
-      } else if (doc.data.stockQty != null) {
-        const have = Number(doc.data.stockQty);
-        if (have < Number(item.qty)) short.push(item.name || item.productId);
-        const next = Math.max(0, have - Number(item.qty));
-        const fields = { stockQty: next };
-        if (next <= 0) fields.inStock = false;
-        await fs.patch("products/" + item.productId, fields);
-      }
-    } catch (e) { short.push(item.name || item.productId); }
+      const r = await adjustStock(fs, item, -1);
+      if (r === "short" || r === "missing") short.push(label);
+    } catch (e) { short.push(label); }
   }
   return short;
 }
@@ -890,9 +918,10 @@ async function settleOrderPaid(env, order, paymentId) {
         const referees = Array.isArray(rd.data.referees)
           ? rd.data.referees.map(function (x) { return String(x).toLowerCase(); })
           : [];
-        if (key && referees.indexOf(key) < 0) referees.push(key);
+        const isNewReferee = !!key && referees.indexOf(key) < 0;
+        if (isNewReferee) referees.push(key);
         const unique = referees.length;
-        const earned = unique > 0 && unique % 3 === 0 ? 1 : 0;
+        const earned = isNewReferee && unique % 3 === 0 ? 1 : 0;
         await fs.patch("referrals/" + current.referralCode, {
           referees: referees,
           count: unique % 3,
@@ -998,7 +1027,7 @@ async function handleLookupOrder(request, env) {
     return json({ error: "Too many lookups. Please wait a minute." }, 429);
   }
   let body;
-  try { body = await request.json(); } catch { return json({ error: "Bad request" }, 400); }
+  try { body = (await request.json()) || {}; } catch { return json({ error: "Bad request" }, 400); }
   const reference = String(body.reference || "").trim().toUpperCase().slice(0, 20);
   const email = String(body.email || "").trim().toLowerCase().slice(0, 200);
   if (!reference || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
@@ -1113,15 +1142,21 @@ async function handleConfirmPayment(request, env) {
     return json({ error: "Too many attempts. Please wait a minute." }, 429);
   }
   let body;
-  try { body = await request.json(); } catch { return json({ error: "Bad request" }, 400); }
+  try { body = (await request.json()) || {}; } catch { return json({ error: "Bad request" }, 400); }
   const orderId = String(body.orderId || "").trim();
   const reference = String(body.reference || "").trim().toUpperCase();
   const checkoutId = String(body.checkoutId || "").trim();
   if (!orderId && !reference && !checkoutId) return json({ error: "Missing order." }, 400);
+  if ((orderId && !safeId(orderId)) || (reference && !/^[A-Z0-9-]{1,20}$/.test(reference)) || (checkoutId && !safeId(checkoutId))) {
+    return json({ error: "Order not found." }, 404);
+  }
 
   try {
     const fs = new Firestore(env);
     let doc = orderId ? await fs.get("orders/" + orderId) : null;
+    // The order id (a random uuid) and the checkout id are secrets only the buyer holds; a reference is short
+    // and guessable, so a lookup by reference alone must not reveal order contents.
+    const holdsSecret = !!doc;
     if (!doc && reference) {
       const found = await fs.query("orders", "reference", "EQUAL", reference, 2);
       if (found && found[0]) doc = await fs.get("orders/" + found[0].id);
@@ -1133,7 +1168,11 @@ async function handleConfirmPayment(request, env) {
     if (!doc) return json({ error: "Order not found." }, 404);
     const order = doc.data;
     // Never touch an order that is already paid or further along (no status regressions).
-    if (isPaidLike(order.status)) return json({ ok: true, status: order.status, order: publicOrder(order) });
+    if (isPaidLike(order.status)) {
+      return json(holdsSecret || (checkoutId && checkoutId === order.yocoCheckoutId)
+        ? { ok: true, status: order.status, order: publicOrder(order) }
+        : { ok: true, status: order.status });
+    }
     if (!order.yocoCheckoutId) return json({ ok: order.status !== "cancelled", status: order.status }, 200);
     if (checkoutId && checkoutId !== order.yocoCheckoutId) {
       return json({ error: "Checkout does not match this order." }, 400);
@@ -1409,7 +1448,7 @@ async function handleQuote(request, env) {
     return json({ error: "Too many requests. Please wait a minute." }, 429);
   }
   let body;
-  try { body = await request.json(); } catch { return json({ error: "Bad request" }, 400); }
+  try { body = (await request.json()) || {}; } catch { return json({ error: "Bad request" }, 400); }
   const req = promoRequestBody(body || {});
   if (!req.items.length || req.items.length > 50) return json({ error: "Your cart is empty." }, 400);
   try {
@@ -1607,7 +1646,7 @@ async function handleDeviceToken(request, env) {
     return json({ error: "Forbidden" }, 403);
   }
   let body;
-  try { body = await request.json(); } catch { return json({ error: "Bad request" }, 400); }
+  try { body = (await request.json()) || {}; } catch { return json({ error: "Bad request" }, 400); }
   const token = String(body.token || "").trim().slice(0, 400);
   if (!token) return json({ error: "Missing token" }, 400);
   try {
@@ -1714,17 +1753,32 @@ async function handlePlaceOrder(request, env) {
   }
 
   const items = [];
+  let totalUnits = 0;
   for (const raw of rawItems) {
+    if (!raw || typeof raw !== "object") return json({ error: "One of the cart items is invalid." }, 400);
     const productId = String(raw.productId || "").trim();
     const qty = Math.floor(Number(raw.qty));
-    if (!productId || !isFinite(qty) || qty < 1 || qty > 99) {
+    if (!safeId(productId) || !isFinite(qty) || qty < 1 || qty > 99) {
       return json({ error: "One of the cart items is invalid." }, 400);
     }
+    totalUnits += qty;
     items.push({ productId: productId, sizeKey: String(raw.sizeKey || "").trim(), qty: qty });
   }
 
+  if (totalUnits > 50) return json({ error: "That is a very large order. Please contact us to arrange it." }, 400);
+
+  // Unpaid orders hold stock for 30 minutes, so one account may only have a couple open at a time.
+  try {
+    const mine = await new Firestore(env).query("orders", "uid", "EQUAL", uid, 200);
+    const open = mine.filter(function (o) { return o && o.status === "pending"; }).length;
+    if (open >= 2) {
+      return json({ error: "You already have orders waiting for payment. Please pay for them, or wait a few minutes for them to expire, before placing another." }, 429);
+    }
+  } catch (e) { /* if the check fails the other limits still apply */ }
+
   let referral = null;
   const rawRef = String(body.referralCode || "").trim().toUpperCase().slice(0, 20);
+  if (rawRef && !/^[A-Z0-9-]{1,20}$/.test(rawRef)) return json({ error: "That referral code doesn't exist." }, 400);
   if (rawRef) {
     try {
       const doc = await new Firestore(env).get("referrals/" + rawRef);
@@ -1903,6 +1957,16 @@ class Firestore {
     const data = await res.json().catch(function () { return {}; });
     if (!res.ok) throw httpError(res.status === 400 ? 400 : 503, "Account service unavailable.");
     return data;
+  }
+
+  /** Auth records for up to 100 uids per call (emailVerified, email). */
+  async getUsersByIds(uids) {
+    const out = new Map();
+    for (let i = 0; i < uids.length; i += 100) {
+      const data = await this.idToolkit("accounts:lookup", { localId: uids.slice(i, i + 100) });
+      for (const u of (data && data.users) || []) out.set(u.localId, u);
+    }
+    return out;
   }
 
   async getUserByEmail(email) {
@@ -2594,7 +2658,7 @@ async function bumpEmailCounters(fs, delta, now) {
  * ticket for sendEmail(). Throws (status 429, code EMAIL_LIMIT) over a limit,
  * or (503) when the counters can't be updated — nothing may be sent then.
  */
-async function reserveEmails(env, count) {
+async function reserveEmails(env, count, optional) {
   const n = Math.max(1, Math.floor(Number(count) || 0));
   const limits = emailLimits(env);
   if (!env.FIREBASE_SERVICE_ACCOUNT) {
@@ -2611,7 +2675,9 @@ async function reserveEmails(env, count) {
     throw httpError(503, "Email blocked: the spend counter couldn't be updated, so nothing was sent.");
   }
   let err = null;
-  if (totals.day > limits.daily) {
+  // Welcome and password-reset mail is optional: it may never use the last slice of the day, which is kept for receipts.
+  const dailyCap = optional ? Math.max(0, limits.daily - Math.min(100, Math.ceil(limits.daily * 0.25))) : limits.daily;
+  if (totals.day > dailyCap) {
     err = limitError("Daily email limit reached (" + limits.daily + "). " + (limits.daily >= EMAIL_DAILY_CEILING
       ? "That is the hard ceiling in the Worker code." : "Raise EMAIL_DAILY_LIMIT if this is expected."), "daily");
   } else if (totals.month > limits.monthly) {
@@ -2648,14 +2714,14 @@ async function emailAllowance(env, fs) {
  * run reserves its whole chunk at once; otherwise this call reserves the
  * recipients itself before anything is sent.
  */
-async function sendEmail(env, { from, to, subject, html, text, replyTo, headers }, ticket) {
+async function sendEmail(env, { from, to, subject, html, text, replyTo, headers }, ticket, opts) {
   if (!emailConfigured(env)) throw httpError(503, "Email not configured");
   const recipients = (Array.isArray(to) ? to : [to]).filter(Boolean).length;
   if (!recipients) throw httpError(400, "No recipient");
   if (ticket && emailTickets.has(ticket) && ticket.remaining >= recipients) {
     ticket.remaining -= recipients;
   } else {
-    await reserveEmails(env, recipients);
+    await reserveEmails(env, recipients, !!(opts && opts.optional));
   }
   return await sendSes(env, { from: from, to: to, subject: subject, html: html, text: text, replyTo: replyTo, headers: headers });
 }
@@ -2906,7 +2972,7 @@ async function handleEmailTest(request, env) {
     return json({ error: "Too many test emails. Try again later." }, 429);
   }
   let body;
-  try { body = await request.json(); } catch { return json({ error: "Bad request" }, 400); }
+  try { body = (await request.json()) || {}; } catch { return json({ error: "Bad request" }, 400); }
   const to = String(body.to || "").trim();
   if (to.length > 200 || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) return json({ error: "Invalid recipient" }, 400);
   const newsletter = body.kind === "newsletter";
@@ -3020,7 +3086,19 @@ async function newsletterAudience(fs) {
     }
     if (rows.length < page) break;
   }
-  return out;
+  // A profile can claim any address, and Firebase lets anyone sign up with an address they do not own.
+  // So only mail accounts whose email is VERIFIED, and only at the address on the account itself.
+  const users = await fs.getUsersByIds(out.map(function (r) { return r.uid; }));
+  const verified = [];
+  const taken = new Set();
+  for (const r of out) {
+    const u = users.get(r.uid);
+    const own = u && u.emailVerified === true ? String(u.email || "").trim().toLowerCase() : "";
+    if (!own || own !== r.email || taken.has(own)) continue;
+    taken.add(own);
+    verified.push(r);
+  }
+  return verified;
 }
 
 /**
@@ -3283,7 +3361,7 @@ async function handleNewsletterSend(request, env) {
     return json({ error: "Newsletters aren't set up yet: add the NEWSLETTER_SECRET Worker secret." }, 503);
   }
   let body;
-  try { body = await request.json(); } catch { return json({ error: "Bad request" }, 400); }
+  try { body = (await request.json()) || {}; } catch { return json({ error: "Bad request" }, 400); }
   const id = String(body.newsletterId || "");
   if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) return json({ error: "Bad newsletter id" }, 400);
   try {
@@ -3345,8 +3423,12 @@ async function handleUnsubscribe(request, env) {
   const token = new URL(request.url).searchParams.get("t") || "";
   const uid = await verifyUnsubscribeToken(env, token);
   if (!uid) return unsubscribePage(400, "This link isn't valid", "The unsubscribe link is incomplete or was changed. " + sorry);
-  // Link scanners often send HEAD first: never change anything on HEAD.
+  // Mail scanners and link previewers fetch links with HEAD or GET: neither may change anything.
+  // GET shows a page with a button; only the POST from that button (or the mail app's one-click) unsubscribes.
   if (request.method === "HEAD") return new Response(null, { status: 200, headers: { "Cache-Control": "no-store" } });
+  if (request.method === "GET") {
+    return unsubscribePage(200, "Unsubscribe from our newsletter?", "Press the button to stop receiving newsletters from Kauā Fragrances. Order emails (receipts and delivery updates) will still arrive.", token, "confirm");
+  }
   let resubscribe = false;
   if (request.method === "POST") {
     const form = await request.text().catch(function () { return ""; });
@@ -3371,8 +3453,13 @@ async function handleUnsubscribe(request, env) {
 }
 
 /** Small branded page for the unsubscribe link. */
-function unsubscribePage(status, title, message, token) {
-  const again = token
+function unsubscribePage(status, title, message, token, mode) {
+  const confirmForm = token && mode === "confirm"
+    ? `<form method="post" action="${UNSUBSCRIBE_PATH}?t=${esc(token)}" style="margin-top:22px">
+        <input type="hidden" name="confirm" value="1">
+        <button type="submit" style="background:#141210;border:0;color:#fff;border-radius:999px;padding:12px 26px;font:inherit;font-size:15px;font-weight:700;cursor:pointer">Yes, unsubscribe me</button>
+      </form>` : "";
+  const again = token && mode !== "confirm"
     ? `<form method="post" action="${UNSUBSCRIBE_PATH}?t=${esc(token)}" style="margin-top:22px">
         <input type="hidden" name="resubscribe" value="1">
         <button type="submit" style="background:none;border:1px solid #d8d2ca;color:#3b352f;border-radius:999px;padding:10px 20px;font:inherit;font-size:14px;cursor:pointer">Unsubscribed by mistake? Subscribe again</button>
@@ -3386,7 +3473,7 @@ function unsubscribePage(status, title, message, token) {
     <div style="font-weight:800;letter-spacing:5px;font-size:16px;margin-top:6px">KAUĀ&nbsp;FRAGRANCES</div>
     <h1 style="font-size:22px;margin:22px 0 8px">${esc(title)}</h1>
     <p style="line-height:1.6;color:#3b352f;margin:0">${esc(message)}</p>
-    ${again}
+    ${confirmForm}${again}
     <p style="margin-top:26px"><a href="${SITE_URL}" style="color:#7a4a2b;font-weight:700">Visit the shop</a></p>
   </div>
 </main></body></html>`;
