@@ -82,6 +82,10 @@ export default {
       if (url.pathname === "/api/device-token") return cors(await handleDeviceToken(request, env), request);
       if (url.pathname === "/api/request-password-reset") return cors(await handleRequestPasswordReset(request, env), request);
       if (url.pathname === "/api/reset-password") return cors(await handleResetPassword(request, env), request);
+      if (url.pathname === "/api/request-verification") return cors(await handleRequestVerification(request, env), request);
+      if (url.pathname === "/api/verify-email") return cors(await handleVerifyEmail(request, env), request);
+      if (url.pathname === "/api/admin/unverified-users") return cors(await handleAdminUnverified(request, env), request);
+      if (url.pathname === "/api/admin/verify-user") return cors(await handleAdminVerifyUser(request, env), request);
       if (url.pathname === "/api/yoco/webhook") return await handleYocoWebhook(request, env);
       if (url.pathname === "/api/send-email") return cors(await handleSend(request, env), request);
       if (url.pathname === "/api/cloudinary-sign") return cors(await handleCloudinarySign(request, env), request);
@@ -469,6 +473,159 @@ async function handleResetPassword(request, env) {
     if (e && e.status === 400) return json({ error: "That reset link is invalid or has expired." }, 400);
     return json({ error: "Could not reset the password. Please request a new link." }, 500);
   }
+}
+
+// ---------- email verification ----------
+// Our own link + email (SES), instead of Firebase's built-in verification
+// template, so the email always carries a working button on our domain.
+
+const VERIFY_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** POST /api/request-verification: signed-in customer asks for a verification email. */
+async function handleRequestVerification(request, env) {
+  if (!env.FIREBASE_SERVICE_ACCOUNT || !emailConfigured(env)) {
+    return json({ error: "Verification email is temporarily unavailable." }, 503);
+  }
+  if (!rateLimit("verifyreq:" + clientIp(request), 8, 3600000)) {
+    return json({ error: "Too many requests. Please try again later." }, 429);
+  }
+  const auth = request.headers.get("Authorization") || "";
+  const user = auth.indexOf("Bearer ") === 0 ? await verifyIdToken(env, auth.slice(7)) : null;
+  if (!user || !user.localId || !user.email) return json({ error: "Please sign in again." }, 401);
+  if (user.emailVerified === true) return json({ ok: true, alreadyVerified: true });
+  let body = {};
+  try { body = (await request.json()) || {}; } catch { body = {}; }
+  const next = body.next === "/checkout" ? "/checkout" : "/account";
+  const email = String(user.email).trim().toLowerCase();
+  try {
+    const fs = new Firestore(env);
+    // At most 3 links an hour and one a minute per account, across Worker instances.
+    const recent = (await fs.query("emailVerifications", "uid", "EQUAL", user.localId, 10))
+      .filter(function (r) { return Date.now() - Number(r.createdAt || 0) < 3600000; });
+    if (recent.length >= 3 || recent.some(function (r) { return Date.now() - Number(r.createdAt || 0) < 60000; })) {
+      return json({ error: "We just sent you a link. Please check your inbox (and spam), or wait a minute." }, 429);
+    }
+    const token = randomTokenHex(32);
+    await fs.patch("emailVerifications/" + (await sha256Hex(token)), {
+      uid: user.localId, email: email, next: next,
+      expiresAt: Date.now() + VERIFY_TTL_MS, used: false, createdAt: Date.now(),
+    });
+    const link = SITE_URL + "/verify-email?token=" + token;
+    const name = String(user.displayName || "").trim() || "there";
+    await sendEmail(env, {
+      from: FROM_HELLO, to: email, replyTo: "hello@kauafragrances.co.za",
+      subject: "Confirm your email for Kauā Fragrances",
+      html: verifyHtml(name, link),
+      text: "Hi " + name + ",\n\nConfirm your email to finish setting up your Kauā Fragrances account:\n" + link +
+        "\n\nThe link works for 24 hours. If you didn't sign up, you can ignore this email.",
+    });
+    return json({ ok: true });
+  } catch (e) {
+    if (e && e.code === "EMAIL_LIMIT") return json({ error: "Email is busy right now. Please try again in a little while." }, 429);
+    return json({ error: "Could not send the verification email. Please try again shortly." }, 502);
+  }
+}
+
+/** POST /api/verify-email { token }: the link from the email. */
+async function handleVerifyEmail(request, env) {
+  if (!env.FIREBASE_SERVICE_ACCOUNT) return json({ error: "Verification is temporarily unavailable." }, 503);
+  if (!rateLimit("verify:" + clientIp(request), 20, 60000)) return json({ error: "Too many attempts. Please wait a minute." }, 429);
+  let body;
+  try { body = (await request.json()) || {}; } catch { return json({ error: "Bad request" }, 400); }
+  const token = String(body.token || "").trim().toLowerCase();
+  const bad = () => json({ error: "That verification link is invalid or has expired. Sign in and ask for a new one." }, 400);
+  if (!/^[a-f0-9]{64}$/.test(token)) return bad();
+  try {
+    const fs = new Firestore(env);
+    const hash = await sha256Hex(token);
+    const doc = await fs.get("emailVerifications/" + hash);
+    if (!doc) return bad();
+    const v = doc.data;
+    const next = v.next === "/checkout" ? "/checkout" : "/account";
+    if (v.used === true) return json({ ok: true, next: next });
+    if (Number(v.expiresAt || 0) < Date.now() || !v.uid) return bad();
+    const u = (await fs.getUsersByIds([v.uid])).get(v.uid);
+    // The link only verifies the address it was sent to.
+    if (!u || String(u.email || "").trim().toLowerCase() !== String(v.email || "")) return bad();
+    if (u.emailVerified !== true) await fs.setEmailVerified(v.uid);
+    await fs.patch("emailVerifications/" + hash, { used: true, usedAt: Date.now() });
+    return json({ ok: true, next: next });
+  } catch (e) {
+    return json({ error: "Could not verify right now. Please try the link again in a minute." }, 500);
+  }
+}
+
+/** GET /api/admin/unverified-users: admin only, accounts that never verified their email. */
+async function handleAdminUnverified(request, env) {
+  if (!(await adminAuthorized(request, env))) return json({ error: "Forbidden" }, 403);
+  if (!env.FIREBASE_SERVICE_ACCOUNT) return json({ error: "Firestore not configured" }, 503);
+  try {
+    const fs = new Firestore(env);
+    const users = (await fs.listUsers(500))
+      .filter(function (u) { return u && u.email && u.emailVerified !== true && u.localId !== env.ADMIN_UID && !u.disabled; })
+      .map(function (u) {
+        return {
+          uid: u.localId, email: u.email, name: u.displayName || "",
+          createdAt: Number(u.createdAt || 0), lastLoginAt: Number(u.lastLoginAt || 0),
+        };
+      })
+      .sort(function (a, b) { return b.createdAt - a.createdAt; });
+    return json({ users: users });
+  } catch (e) {
+    return json({ error: "Could not load accounts." }, 502);
+  }
+}
+
+/** POST /api/admin/verify-user { uid, notify }: admin marks an account verified, optionally emails an apology. */
+async function handleAdminVerifyUser(request, env) {
+  if (!(await adminAuthorized(request, env))) return json({ error: "Forbidden" }, 403);
+  if (!env.FIREBASE_SERVICE_ACCOUNT) return json({ error: "Firestore not configured" }, 503);
+  let body;
+  try { body = (await request.json()) || {}; } catch { return json({ error: "Bad request" }, 400); }
+  const uid = String(body.uid || "");
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid)) return json({ error: "Bad request" }, 400);
+  let verified = false;
+  try {
+    const fs = new Firestore(env);
+    const u = (await fs.getUsersByIds([uid])).get(uid);
+    if (!u || !u.email) return json({ error: "Account not found" }, 404);
+    if (u.emailVerified !== true) await fs.setEmailVerified(uid);
+    verified = true;
+    let emailed = false;
+    if (body.notify === true && emailConfigured(env)) {
+      const name = String(u.displayName || "").trim() || "there";
+      await sendEmail(env, {
+        from: FROM_HELLO, to: u.email, replyTo: "hello@kauafragrances.co.za",
+        subject: "Sorry about that, your Kauā account is ready",
+        html: apologyHtml(name),
+        text: "Hi " + name + ",\n\nSorry! Our verification email went out without its link, so you couldn't finish signing up. " +
+          "We've verified your account for you, so you can sign in and shop now:\n" + SITE_URL + "/account\n\nThank you for your patience.\nKauā Fragrances",
+      });
+      emailed = true;
+    }
+    return json({ ok: true, email: u.email, emailed: emailed });
+  } catch (e) {
+    if (verified) return json({ ok: true, emailed: false, error: "Verified, but the apology email failed" + (e && e.message ? ": " + e.message : "") });
+    return json({ error: "Could not update the account." }, 502);
+  }
+}
+
+function verifyHtml(name, link) {
+  return shell(`
+    <h1 style="font-size:22px;margin:0 0 12px">Confirm your email</h1>
+    <p style="line-height:1.6;color:#3b352f">Hi ${esc(name)}, tap the button below to confirm your email and finish setting up your Kauā Fragrances account.</p>
+    <p style="margin:22px 0">${BTN(link, 'Verify my email')}</p>
+    <p style="line-height:1.6;color:#7d766c;font-size:13px">Button not working? Copy this link into your browser:<br><a href="${esc(link)}" style="color:#3b352f;word-break:break-all">${esc(link)}</a></p>
+    <p style="line-height:1.6;color:#7d766c;font-size:13px">The link works for 24 hours. If you didn't sign up, you can ignore this email.</p>`);
+}
+
+function apologyHtml(name) {
+  return shell(`
+    <h1 style="font-size:22px;margin:0 0 12px">Sorry about that, ${esc(name)}</h1>
+    <p style="line-height:1.6;color:#3b352f">Our verification email went out without its link, so you couldn't finish signing up. That's on us.</p>
+    <p style="line-height:1.6;color:#3b352f">We've verified your account for you. You can sign in and shop right away.</p>
+    <p style="margin:22px 0">${BTN(SITE_URL + '/account', 'Go to my account')}</p>
+    <p style="line-height:1.6;color:#3b352f">Thank you for your patience.<br>Kauā Fragrances</p>`);
 }
 
 function randomTokenHex(bytes) {
@@ -1972,6 +2129,16 @@ class Firestore {
   async getUserByEmail(email) {
     const data = await this.idToolkit("accounts:lookup", { email: [email] });
     return data && data.users && data.users[0] ? data.users[0] : null;
+  }
+
+  async setEmailVerified(uid) {
+    await this.idToolkit("accounts:update", { localId: uid, emailVerified: true });
+  }
+
+  /** Newest accounts first (Identity Toolkit accounts:query). */
+  async listUsers(limit) {
+    const data = await this.idToolkit("accounts:query", { returnUserInfo: true, limit: String(limit || 500), sortBy: "CREATED_AT", order: "DESC" });
+    return (data && data.userInfo) || [];
   }
 
   async updatePassword(uid, password) {

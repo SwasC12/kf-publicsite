@@ -102,6 +102,24 @@ export class AuthService {
     const toCheckout = location.pathname.startsWith('/checkout') ||
       new URLSearchParams(location.search).get('return') === '/checkout';
     const back = toCheckout ? '/checkout' : '/account';
+    // Our Worker sends the email (SES, our own template with a real button).
+    // Firebase's built-in mailer is only the fallback if the Worker can't.
+    try {
+      const res = await fetch('/api/request-verification', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (await u.getIdToken()) },
+        body: JSON.stringify({ next: back }),
+      });
+      if (res.ok) return;
+      if (res.status === 429 || res.status === 401) {
+        const data = await res.json().catch(() => ({}));
+        this.error.set(data?.error || 'Please wait a minute before asking again.');
+        throw new Error('verification-throttled');
+      }
+    } catch (e: any) {
+      if (e?.message === 'verification-throttled') throw e;
+      /* network / worker down: fall back to Firebase below */
+    }
     try {
       await m.sendEmailVerification(u, { url: location.origin + back });
     } catch (e: any) {

@@ -21,6 +21,7 @@ export const routes: Routes = [
   { path: 'terms', loadComponent: () => import('@features/pages').then((m) => m.TermsComponent), title: 'Terms of Sale · Kauā Fragrances' },
   { path: 'privacy', loadComponent: () => import('@features/pages').then((m) => m.PrivacyComponent), title: 'Privacy Policy · Kauā Fragrances' },
   { path: 'reset-password', loadComponent: () => import('@features/account/reset-password.component').then((m) => m.ResetPasswordComponent), title: 'Reset password · Kauā Fragrances' },
+  { path: 'verify-email', loadComponent: () => import('@features/account/verify-email.component').then((m) => m.VerifyEmailComponent), title: 'Verify email · Kauā Fragrances' },
   { path: 'order-confirmed', loadComponent: () => import('@features/checkout/confirmation.component').then((m) => m.ConfirmationComponent), title: 'Order placed · Kauā Fragrances' },
   { path: '**', redirectTo: '' },
 ];
