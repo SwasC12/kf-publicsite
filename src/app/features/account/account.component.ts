@@ -142,9 +142,10 @@ export class AccountComponent {
       if (!isValidEmail(this.email)) return;
       const ok = await this.auth.signUp(this.name, this.email, this.password);
       if (ok) {
-        // Record the newsletter choice (with its timestamp) on the new profile.
-        const uid = (await getAuthInstance()).currentUser?.uid;
-        if (uid) await this.cust.setNewsletter(this.newsletter, uid);
+        // Create the profile now (name + email + newsletter choice), so the shop
+        // knows who signed up even before they place an order.
+        const cu = (await getAuthInstance()).currentUser;
+        if (cu?.uid) await this.cust.createProfile(cu.uid, this.name, cu.email || this.email, this.newsletter);
         this.verifySent.set(true);
         this.emailSvc.welcome(this.email.trim(), this.name.trim());
         this.afterAuth();

@@ -86,6 +86,7 @@ export default {
       if (url.pathname === "/api/verify-email") return cors(await handleVerifyEmail(request, env), request);
       if (url.pathname === "/api/admin/unverified-users") return cors(await handleAdminUnverified(request, env), request);
       if (url.pathname === "/api/admin/verify-user") return cors(await handleAdminVerifyUser(request, env), request);
+      if (url.pathname === "/api/admin/backfill-profiles") return cors(await handleAdminBackfillProfiles(request, env), request);
       if (url.pathname === "/api/yoco/webhook") return await handleYocoWebhook(request, env);
       if (url.pathname === "/api/send-email") return cors(await handleSend(request, env), request);
       if (url.pathname === "/api/cloudinary-sign") return cors(await handleCloudinarySign(request, env), request);
@@ -591,19 +592,39 @@ async function handleAdminVerifyUser(request, env) {
     if (!u || !u.email) return json({ error: "Account not found" }, 404);
     if (u.emailVerified !== true) await fs.setEmailVerified(uid);
     verified = true;
+    await fillProfile(fs, uid, u).catch(function () {});
     let emailed = false;
+    let code = null;
     if (body.notify === true && emailConfigured(env)) {
       const name = String(u.displayName || "").trim() || "there";
+      // A personal, single-use thank-you code (online orders, 30 days).
+      const pct = Math.round(Number(body.discountPercent) || 0);
+      let gift = null;
+      if (pct >= 1 && pct <= 50) {
+        const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+        const rnd = new Uint8Array(5);
+        crypto.getRandomValues(rnd);
+        code = "SORRY-" + Array.from(rnd, function (b) { return alphabet[b % alphabet.length]; }).join("");
+        const expiresAt = Date.now() + 30 * 24 * 60 * 60 * 1000;
+        await fs.patch("discounts/" + code, {
+          code: code, type: "percent", value: pct, active: true, scope: "online",
+          maxUses: 1, usedCount: 0, expiresAt: expiresAt, oncePerCustomer: true,
+          note: "Apology code for " + u.email, updatedAt: Date.now(),
+        });
+        gift = { code: code, pct: pct, expires: new Date(expiresAt).toLocaleDateString("en-ZA", { day: "numeric", month: "long", year: "numeric" }) };
+      }
       await sendEmail(env, {
         from: FROM_HELLO, to: u.email, replyTo: "hello@kauafragrances.co.za",
-        subject: "Sorry about that, your Kauā account is ready",
-        html: apologyHtml(name),
+        subject: gift ? "Sorry about that. Here's " + gift.pct + "% off your first order" : "Sorry about that, your Kauā account is ready",
+        html: apologyHtml(name, gift),
         text: "Hi " + name + ",\n\nSorry! Our verification email went out without its link, so you couldn't finish signing up. " +
-          "We've verified your account for you, so you can sign in and shop now:\n" + SITE_URL + "/account\n\nThank you for your patience.\nKauā Fragrances",
+          "We've verified your account for you, so you can sign in and shop now:\n" + SITE_URL + "/account\n\n" +
+          (gift ? "As a thank you for your patience, here's " + gift.pct + "% off your next order with code " + gift.code + " (one use, valid until " + gift.expires + ").\n\n" : "") +
+          "Thank you for your patience.\nKauā Fragrances",
       });
       emailed = true;
     }
-    return json({ ok: true, email: u.email, emailed: emailed });
+    return json({ ok: true, email: u.email, emailed: emailed, code: code });
   } catch (e) {
     if (verified) return json({ ok: true, emailed: false, error: "Verified, but the apology email failed" + (e && e.message ? ": " + e.message : "") });
     return json({ error: "Could not update the account." }, 502);
@@ -2976,6 +2997,43 @@ ${pre}
 /** Divider line inside the card. */
 const HR = `<div style="height:1px;background:${EM.line};margin:28px 0;line-height:1px;font-size:1px">&nbsp;</div>`;
 
+/** Copy name/email from the login record onto customers/{uid} when the profile lacks them. */
+async function fillProfile(fs, uid, u) {
+  const doc = await fs.get("customers/" + uid);
+  const cur = (doc && doc.data) || {};
+  const patch = {};
+  if (!String(cur.name || "").trim() && String(u.displayName || "").trim()) patch.name = String(u.displayName).trim().slice(0, 120);
+  if (!String(cur.email || "").trim() && u.email) patch.email = String(u.email);
+  if (!cur.uid) patch.uid = uid;
+  if (!Object.keys(patch).length) return false;
+  patch.updatedAt = Date.now();
+  await fs.patch("customers/" + uid, patch);
+  return true;
+}
+
+/** POST /api/admin/backfill-profiles { uids }: admin only, fill missing names/emails from login records. */
+async function handleAdminBackfillProfiles(request, env) {
+  if (!(await adminAuthorized(request, env))) return json({ error: "Forbidden" }, 403);
+  if (!env.FIREBASE_SERVICE_ACCOUNT) return json({ error: "Firestore not configured" }, 503);
+  let body;
+  try { body = (await request.json()) || {}; } catch { return json({ error: "Bad request" }, 400); }
+  const uids = (Array.isArray(body.uids) ? body.uids : [])
+    .map(String).filter(function (x) { return /^[A-Za-z0-9_-]{1,128}$/.test(x); }).slice(0, 300);
+  if (!uids.length) return json({ ok: true, updated: 0 });
+  try {
+    const fs = new Firestore(env);
+    const users = await fs.getUsersByIds(uids);
+    let updated = 0;
+    for (const uid of uids) {
+      const u = users.get(uid);
+      if (u && await fillProfile(fs, uid, u).catch(function () { return false; })) updated++;
+    }
+    return json({ ok: true, updated: updated });
+  } catch (e) {
+    return json({ error: "Could not update profiles." }, 502);
+  }
+}
+
 function verifyHtml(name, link) {
   return shell(`
     <h1 style="${T.h1}">Confirm your email address</h1>
@@ -3010,17 +3068,27 @@ function welcomeHtml(name) {
   'Your account is ready. Discover long-lasting fragrances made to last the day.');
 }
 
-function apologyHtml(name) {
+function apologyHtml(name, gift) {
+  const giftBlock = gift ? `
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:28px 0 8px">
+      <tr><td align="center" style="background:${EM.canvas};border:1px dashed ${EM.accent};border-radius:8px;padding:26px 20px">
+        <p style="margin:0 0 6px;font-family:${EM.font};font-size:12px;letter-spacing:2px;text-transform:uppercase;color:${EM.muted}">A thank you for your patience</p>
+        <p style="margin:0 0 12px;font-family:${EM.serif};font-size:30px;line-height:1.2;color:${EM.ink}">${gift.pct}% off your next order</p>
+        <p style="margin:0 0 10px;font-family:'Courier New',Courier,monospace;font-size:24px;font-weight:700;letter-spacing:4px;color:${EM.ink}">${esc(gift.code)}</p>
+        <p style="margin:0;font-family:${EM.font};font-size:12px;line-height:1.6;color:${EM.muted}">Enter the code at checkout. One use, valid until ${esc(gift.expires)}.</p>
+      </td></tr>
+    </table>` : '';
   return shell(`
-    <h1 style="${T.h1}">Your account is ready</h1>
+    <h1 style="${T.h1}">We're sorry, and your account is ready</h1>
     <p style="${T.p}">Hi ${esc(name)},</p>
-    <p style="${T.p}">We owe you an apology. The verification email we sent when you signed up was missing its confirmation link, so you weren't able to finish setting up your account.</p>
+    <p style="${T.p}">We owe you an apology. The verification email we sent when you signed up was missing its confirmation link, so you weren't able to finish setting up your account. That's on us, and we're sorry for the frustration.</p>
     <p style="${T.p}">We've fixed the problem and verified your account for you. There's nothing more you need to do: you can sign in and shop right away.</p>
-    <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:28px 0"><tr><td>${BTN(SITE_URL + '/account', 'Sign in to my account')}</td></tr></table>
+    ${giftBlock}
+    <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:24px 0"><tr><td>${BTN(SITE_URL, gift ? 'Shop with ' + gift.pct + '% off' : 'Start shopping')}</td></tr></table>
     ${HR}
-    <p style="${T.small}">Thank you for your patience. If anything still isn't working, reply to this email and we'll sort it out personally.</p>
+    <p style="${T.small}">If anything still isn't working, simply reply to this email and we'll sort it out personally.</p>
     <p style="${T.sign}">Kind regards,<br><strong style="color:${EM.ink}">The Kauā Fragrances team</strong></p>`,
-  "Sorry about the missing link. We've verified your account for you.");
+  gift ? `Sorry about the missing link. Your account is verified, and here's ${gift.pct}% off to say thanks.` : "Sorry about the missing link. We've verified your account for you.");
 }
 
 function restockHtml(product) {

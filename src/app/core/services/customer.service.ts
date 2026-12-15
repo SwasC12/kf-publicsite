@@ -109,6 +109,22 @@ export class CustomerService {
   /** The last choice written this session (a profile read in flight may predate it). */
   private lastNewsletter: { uid: string; newsletter: boolean; newsletterAt: number } | null = null;
 
+  /** Right after sign-up: name, email and the newsletter choice in one write. */
+  async createProfile(uid: string, name: string, email: string, newsletter: boolean): Promise<boolean> {
+    const now = Date.now();
+    const data: Record<string, unknown> = { uid, newsletter, newsletterAt: now, updatedAt: now };
+    if (name.trim()) data['name'] = name.trim().slice(0, 120);
+    if (email) data['email'] = email; // must equal the account email (Firestore rule)
+    try {
+      await setDoc(doc(getDb(), 'customers', uid), data, { merge: true });
+      this.lastNewsletter = { uid, newsletter, newsletterAt: now };
+      return true;
+    } catch {
+      // Fall back to the newsletter-only write so the consent record is never lost.
+      return this.setNewsletter(newsletter, uid);
+    }
+  }
+
   async setNewsletter(optIn: boolean, uid?: string): Promise<boolean> {
     const id = uid || this.auth.user()?.uid;
     if (!id) return false;
