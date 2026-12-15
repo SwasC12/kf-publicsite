@@ -108,7 +108,7 @@ const CSP = "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ances
   "img-src 'self' data: blob: https://res.cloudinary.com https://firebasestorage.googleapis.com https://*.googleusercontent.com; " +
   "media-src 'self' https://res.cloudinary.com; script-src 'self'; " +
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; " +
-  "connect-src 'self' https://*.googleapis.com https://*.google.com https://*.firebaseio.com https://*.cloudfunctions.net; " +
+  "connect-src 'self' https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; " +
   "worker-src 'self' blob:; manifest-src 'self'; upgrade-insecure-requests";
 
 // Angular's content-hashed build output (main-XXXXXXXX.js, chunk-XXXXXXXX.js,
