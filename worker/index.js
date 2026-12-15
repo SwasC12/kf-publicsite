@@ -62,6 +62,10 @@ export default {
         }
         return cors(await handleEmailUsage(request, env), request);
       }
+      // Admin: list accounts that never verified their email (read-only, GET).
+      if (url.pathname === "/api/admin/unverified-users" && request.method === "GET") {
+        return cors(await handleAdminUnverified(request, env), request);
+      }
       if (url.pathname === "/api/yoco/webhook" && (request.method === "GET" || request.method === "HEAD")) {
         return new Response("ok", { status: 200, headers: { "Content-Type": "text/plain" } });
       }
