@@ -53,7 +53,8 @@ export default {
       // /api/email/test, /api/newsletter/send and /api/email/usage are admin-token only, too.
       if (url.pathname !== "/api/send-email" && url.pathname !== "/api/cloudinary-sign" &&
           url.pathname !== "/api/email/test" && url.pathname !== "/api/newsletter/send" &&
-          url.pathname !== "/api/email/usage" && !originAllowed(origin, env)) {
+          url.pathname !== "/api/email/usage" && url.pathname.indexOf("/api/admin/") !== 0 &&
+          !originAllowed(origin, env)) {
         return json({ error: "Origin not allowed" }, 403);
       }
       if (url.pathname === "/api/email/usage" && request.method === "GET") {
