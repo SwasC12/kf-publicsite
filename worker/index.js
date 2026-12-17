@@ -53,9 +53,15 @@ export default {
       // /api/email/test, /api/newsletter/send and /api/email/usage are admin-token only, too.
       if (url.pathname !== "/api/send-email" && url.pathname !== "/api/cloudinary-sign" &&
           url.pathname !== "/api/email/test" && url.pathname !== "/api/newsletter/send" &&
-          url.pathname !== "/api/email/usage" && url.pathname.indexOf("/api/admin/") !== 0 &&
+          url.pathname !== "/api/email/usage" && url.pathname !== "/api/email/limits" && url.pathname.indexOf("/api/admin/") !== 0 &&
           !originAllowed(origin, env)) {
         return json({ error: "Origin not allowed" }, 403);
+      }
+      if (url.pathname === "/api/email/limits" && request.method === "POST") {
+        if (!(await edgeLimit(env, url.pathname + ":" + clientIp(request)))) {
+          return cors(json({ error: "Too many requests. Please wait a minute." }, 429), request);
+        }
+        return cors(await handleEmailLimits(request, env), request);
       }
       if (url.pathname === "/api/email/usage" && request.method === "GET") {
         if (!(await edgeLimit(env, url.pathname + ":" + clientIp(request)))) {
@@ -310,15 +316,10 @@ async function handleSend(request, env) {
     if (!user || !user.email || String(user.email).toLowerCase() !== to.toLowerCase()) {
       return json({ error: "Recipient does not match the signed-in account" }, 403);
     }
+    // Welcome comes after the email is verified (sent by /api/verify-email), never at sign-up.
+    if (user.emailVerified !== true) return json({ ok: true, skipped: "unverified" });
     try {
-      // One welcome per account: a script cannot use sign-ups to burn the email budget.
-      const wfs = new Firestore(env);
-      if (await wfs.get("welcomeSent/" + user.localId)) return json({ ok: true });
-      await wfs.patch("welcomeSent/" + user.localId, { at: Date.now() });
-      const mail = await composeEmail(env, "welcome",
-        Object.assign(baseVars(SITE_URL), { customer: { name: name, firstName: name.split(" ")[0], email: to } }),
-        { subject: "Welcome to Kauā Fragrances", html: welcomeHtml(name) });
-      await sendEmail(env, Object.assign({ from: FROM_HELLO, to, replyTo: "hello@kauafragrances.co.za" }, mail), undefined, { optional: true });
+      await sendWelcomeOnce(env, new Firestore(env), user.localId, to, name);
       return json({ ok: true });
     } catch (e) {
       return sendFailed(e);
@@ -543,6 +544,18 @@ async function handleRequestVerification(request, env) {
   }
 }
 
+/** The welcome email, once per account (welcomeSent/{uid}). Optional mail: it can't use the receipts reserve. */
+async function sendWelcomeOnce(env, fs, uid, to, name) {
+  if (await fs.get("welcomeSent/" + uid)) return false;
+  await fs.patch("welcomeSent/" + uid, { at: Date.now() });
+  const who = String(name || "").trim().slice(0, 80) || "there";
+  const mail = await composeEmail(env, "welcome",
+    Object.assign(baseVars(SITE_URL), { customer: { name: who, firstName: who.split(" ")[0], email: to } }),
+    { subject: "Welcome to Kauā Fragrances", html: welcomeHtml(who) });
+  await sendEmail(env, Object.assign({ from: FROM_HELLO, to: to, replyTo: "hello@kauafragrances.co.za" }, mail), undefined, { optional: true });
+  return true;
+}
+
 /** POST /api/verify-email { token }: the link from the email. */
 async function handleVerifyEmail(request, env) {
   if (!env.FIREBASE_SERVICE_ACCOUNT) return json({ error: "Verification is temporarily unavailable." }, 503);
@@ -566,6 +579,14 @@ async function handleVerifyEmail(request, env) {
     if (!u || String(u.email || "").trim().toLowerCase() !== String(v.email || "")) return bad();
     if (u.emailVerified !== true) await fs.setEmailVerified(v.uid);
     await fs.patch("emailVerifications/" + hash, { used: true, usedAt: Date.now() });
+    // Verified: now (and only now) they get the welcome email. Never blocks the verification itself.
+    if (emailConfigured(env)) {
+      try {
+        const prof = await fs.get("customers/" + v.uid).catch(function () { return null; });
+        const name = (prof && prof.data && String(prof.data.name || "").trim()) || String(u.displayName || "").trim();
+        await sendWelcomeOnce(env, fs, v.uid, String(u.email).trim(), name);
+      } catch (e) { /* best effort */ }
+    }
     return json({ ok: true, next: next });
   } catch (e) {
     return json({ error: "Could not verify right now. Please try the link again in a minute." }, 500);
@@ -2785,11 +2806,52 @@ function envLimit(raw, fallback, ceiling) {
   return Math.min(v, ceiling);
 }
 
-function emailLimits(env) {
+// The limits the owner sets in the admin app (Email tab) live in serverConfig/email { daily, monthly }.
+// Read at most once a minute per Worker instance. Without that doc the Worker vars apply. Either way
+// the hard ceilings above always win.
+let limitsCache = { at: 0, cfg: null };
+
+async function emailLimits(env, fs) {
+  let cfg = null;
+  if (fs) {
+    if (Date.now() - limitsCache.at < 60000) cfg = limitsCache.cfg;
+    else {
+      try {
+        const d = await fs.get("serverConfig/email");
+        cfg = d && d.data ? d.data : null;
+        limitsCache = { at: Date.now(), cfg: cfg };
+      } catch (e) { cfg = limitsCache.cfg; /* keep the last known value */ }
+    }
+  }
   return {
-    daily: envLimit(env.EMAIL_DAILY_LIMIT, EMAIL_DAILY_DEFAULT, EMAIL_DAILY_CEILING),
-    monthly: envLimit(env.EMAIL_MONTHLY_LIMIT, EMAIL_MONTHLY_DEFAULT, EMAIL_MONTHLY_CEILING),
+    daily: envLimit(cfg && cfg.daily != null ? cfg.daily : env.EMAIL_DAILY_LIMIT, EMAIL_DAILY_DEFAULT, EMAIL_DAILY_CEILING),
+    monthly: envLimit(cfg && cfg.monthly != null ? cfg.monthly : env.EMAIL_MONTHLY_LIMIT, EMAIL_MONTHLY_DEFAULT, EMAIL_MONTHLY_CEILING),
+    fromApp: !!(cfg && (cfg.daily != null || cfg.monthly != null)),
   };
+}
+
+/** POST /api/email/limits { daily, monthly } — admin only: set the email caps (never above the ceilings). */
+async function handleEmailLimits(request, env) {
+  if (!(await adminAuthorized(request, env))) return json({ error: "Forbidden" }, 403);
+  if (!env.FIREBASE_SERVICE_ACCOUNT) return json({ error: "Firestore not configured" }, 503);
+  let body;
+  try { body = (await request.json()) || {}; } catch { return json({ error: "Bad request" }, 400); }
+  const daily = Math.floor(Number(body.daily));
+  const monthly = Math.floor(Number(body.monthly));
+  if (!Number.isFinite(daily) || daily < 1 || daily > EMAIL_DAILY_CEILING) {
+    return json({ error: "Daily limit must be between 1 and " + EMAIL_DAILY_CEILING + "." }, 400);
+  }
+  if (!Number.isFinite(monthly) || monthly < 1 || monthly > EMAIL_MONTHLY_CEILING) {
+    return json({ error: "Monthly limit must be between 1 and " + EMAIL_MONTHLY_CEILING + "." }, 400);
+  }
+  if (monthly < daily) return json({ error: "The monthly limit can't be lower than the daily limit." }, 400);
+  try {
+    await new Firestore(env).patch("serverConfig/email", { daily: daily, monthly: monthly, updatedAt: Date.now() });
+    limitsCache = { at: Date.now(), cfg: { daily: daily, monthly: monthly } };
+    return json({ ok: true, dailyLimit: daily, monthlyLimit: monthly });
+  } catch (e) {
+    return json({ error: "Could not save the limits." }, 503);
+  }
 }
 
 /** SAST (Africa/Johannesburg is UTC+2 all year, no daylight saving). */
@@ -2857,15 +2919,16 @@ async function bumpEmailCounters(fs, delta, now) {
  */
 async function reserveEmails(env, count, optional) {
   const n = Math.max(1, Math.floor(Number(count) || 0));
-  const limits = emailLimits(env);
   if (!env.FIREBASE_SERVICE_ACCOUNT) {
     throw httpError(503, "Email blocked: the spend counter (Firestore) isn't configured, so nothing was sent.");
   }
   let fs = null;
   let totals;
+  let limits;
   const now = Date.now();
   try {
     fs = new Firestore(env);
+    limits = await emailLimits(env, fs);
     totals = await bumpEmailCounters(fs, n, now);
   } catch (e) {
     if (fs) await recordEmailBlocked(fs, "Spend counter could not be updated — email not sent.", "counter", n);
@@ -2876,10 +2939,10 @@ async function reserveEmails(env, count, optional) {
   const dailyCap = optional ? Math.max(0, limits.daily - Math.min(100, Math.ceil(limits.daily * 0.25))) : limits.daily;
   if (totals.day > dailyCap) {
     err = limitError("Daily email limit reached (" + limits.daily + "). " + (limits.daily >= EMAIL_DAILY_CEILING
-      ? "That is the hard ceiling in the Worker code." : "Raise EMAIL_DAILY_LIMIT if this is expected."), "daily");
+      ? "That is the hard ceiling in the Worker code." : "Raise the daily limit in the admin app (Email tab) if this is expected."), "daily");
   } else if (totals.month > limits.monthly) {
     err = limitError("Monthly email limit reached (" + limits.monthly + "). " + (limits.monthly >= EMAIL_MONTHLY_CEILING
-      ? "That is the hard ceiling in the Worker code." : "Raise EMAIL_MONTHLY_LIMIT if this is expected."), "monthly");
+      ? "That is the hard ceiling in the Worker code." : "Raise the monthly limit in the admin app (Email tab) if this is expected."), "monthly");
   }
   if (err) {
     // Give the reservation back (if this fails the counters stay too high — the safe side).
@@ -2894,7 +2957,7 @@ async function reserveEmails(env, count, optional) {
 
 /** How many more emails the limits allow right now (for the newsletter pre-check). */
 async function emailAllowance(env, fs) {
-  const limits = emailLimits(env);
+  const limits = await emailLimits(env, fs);
   const p = sastParts();
   const [d, m] = await Promise.all([fs.get("counters/email-day-" + p.day), fs.get("counters/email-month-" + p.month)]);
   const today = Math.max(0, Number(d && d.data.count) || 0);
@@ -2942,6 +3005,8 @@ async function handleEmailUsage(request, env) {
       month: a.month,
       dailyLimit: a.limits.daily,
       monthlyLimit: a.limits.monthly,
+      dailyCeiling: EMAIL_DAILY_CEILING,
+      monthlyCeiling: EMAIL_MONTHLY_CEILING,
       configured: emailConfigured(env),
       lastBlocked: b && b.data && b.data.at
         ? { at: Number(b.data.at) || 0, reason: String(b.data.reason || ""), kind: String(b.data.kind || "") } : null,
@@ -3398,8 +3463,8 @@ const MAX_PICKED = 500;
  * Each is mailed at the email on their own account (never an address typed into a profile),
  * one email per address. Names come from what the admin app stored with the pick.
  */
-async function pickedAudience(fs, nl) {
-  const picked = Array.isArray(nl.pickedRecipients) ? nl.pickedRecipients.slice(0, MAX_PICKED) : [];
+async function pickedAudience(fs, nl, max) {
+  const picked = Array.isArray(nl.pickedRecipients) ? nl.pickedRecipients.slice(0, max || MAX_PICKED) : [];
   const want = [];
   const seenUid = new Set();
   for (const p of picked) {
@@ -3422,9 +3487,35 @@ async function pickedAudience(fs, nl) {
   return out;
 }
 
-/** Who a newsletter goes to: the customers picked for it, else everyone who opted in. */
+/**
+ * Every customer with an account (custom emails "to everyone", e.g. an apology or a notice): each is
+ * mailed at the email on their own account, once per address. Profiles without an account are skipped.
+ */
+async function allCustomersAudience(fs) {
+  const want = [];
+  const page = 500;
+  for (let offset = 0; offset < 50000; offset += page) {
+    const data = await fs.call(":runQuery", { method: "POST", body: { structuredQuery: {
+      from: [{ collectionId: "customers" }],
+      orderBy: [{ field: { fieldPath: "__name__" }, direction: "ASCENDING" }],
+      offset: offset, limit: page,
+    } } });
+    const rows = (data || []).filter(function (row) { return row && row.document; });
+    for (const row of rows) {
+      const uid = row.document.name.split("/").pop();
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid)) continue;
+      const c = fromFs(row.document) || {};
+      want.push({ uid: uid, name: String(c.name || "").trim().slice(0, 80) });
+    }
+    if (rows.length < page) break;
+  }
+  return await pickedAudience(fs, { pickedRecipients: want }, 50000);
+}
+
+/** Who a newsletter goes to: the customers picked for it, every customer, else everyone who opted in. */
 async function newsletterAudience(fs, nl) {
   if (nl && nl.audience === "selected") return await pickedAudience(fs, nl);
+  if (nl && nl.audience === "all") return await allCustomersAudience(fs);
   return await subscriberAudience(fs);
 }
 
@@ -3515,8 +3606,8 @@ async function startNewsletter(env, id, scheduledRun) {
     if (nl.status === "scheduled") {
       await fs.patch("newsletters/" + id, { status: "draft", recipients: 0, updatedAt: Date.now() }).catch(function () {});
     }
-    throw httpError(400, nl.audience === "selected"
-      ? "None of the chosen customers has an account email we can send to. Nothing was sent."
+    throw httpError(400, nl.audience === "selected" || nl.audience === "all"
+      ? "None of those customers has an account email we can send to. Nothing was sent."
       : "There are no subscribers yet. Nothing was sent.");
   }
 
@@ -3528,7 +3619,7 @@ async function startNewsletter(env, id, scheduledRun) {
   }
   if (audience.length > allow.monthLeft) {
     const msg = "Not sent: " + audience.length + " subscribers, but only " + allow.monthLeft + " emails are left this month (" +
-      allow.month + " of " + allow.limits.monthly + " used). Raise EMAIL_MONTHLY_LIMIT or wait until next month.";
+      allow.month + " of " + allow.limits.monthly + " used). Raise the monthly limit in the admin app (Email tab) or wait until next month.";
     await recordEmailBlocked(fs, msg, "monthly", audience.length);
     await fs.patch("newsletters/" + id, { status: "draft", sendNote: msg, updatedAt: Date.now() }).catch(function () {});
     throw limitError(msg, "monthly");

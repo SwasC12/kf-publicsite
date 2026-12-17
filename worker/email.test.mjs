@@ -41,6 +41,7 @@ function decFields(f) { const o = {}; for (const k of Object.keys(f || {})) o[k]
 
 const store = new Map(); // path -> { fields, updateTime }
 let tick = 0;
+const verifiedNow = new Set();
 const put = (path, obj) => store.set(path, { fields: encFields(obj), updateTime: 'u' + (++tick) });
 const get = (path) => (store.has(path) ? decFields(store.get(path).fields) : null);
 const docPath = (u) => decodeURIComponent(String(u).split('/documents/').pop().split('?')[0]);
@@ -74,6 +75,10 @@ globalThis.fetch = async function (input, opts = {}) {
   if (url.includes('oauth2.googleapis.com/token')) return json({ access_token: 'tok', expires_in: 3600 });
   if (url.includes('identitytoolkit.googleapis.com')) {
     const reqBody = JSON.parse(opts.body || '{}');
+    if (typeof reqBody.localId === 'string' && reqBody.emailVerified === true) { verifiedNow.add(reqBody.localId); return json({ localId: reqBody.localId }); }
+    if (Array.isArray(reqBody.localId) && reqBody.localId.includes('c9')) {
+      return json({ users: reqBody.localId.map((id) => id === 'c9' ? { localId: 'c9', email: 'newbie@example.com', displayName: 'Nia Newbie', emailVerified: verifiedNow.has('c9') } : { localId: id }) });
+    }
     if (Array.isArray(reqBody.localId)) {
       // account records for the newsletter's verified-email check: auth email = profile email, unless overridden
       const authOverride = { x1: { email: 'attacker@example.com', emailVerified: true }, x2: { email: 'unver@example.com', emailVerified: false } };
@@ -85,7 +90,8 @@ globalThis.fetch = async function (input, opts = {}) {
     }
     const tok = reqBody.idToken;
     if (tok === 'admin-token') return json({ users: [{ localId: 'admin1', email: 'owner@example.com' }] });
-    if (tok === 'ann-token') return json({ users: [{ localId: 'c1', email: 'ann@example.com' }] });
+    if (tok === 'ann-token') return json({ users: [{ localId: 'c1', email: 'ann@example.com', emailVerified: true }] });
+    if (tok === 'newbie-token') return json({ users: [{ localId: 'c9', email: 'newbie@example.com', emailVerified: verifiedNow.has('c9') }] });
     return json({ error: { message: 'INVALID_ID_TOKEN' } }, 400);
   }
   if (url.includes('.amazonaws.com/')) {
@@ -98,10 +104,10 @@ globalThis.fetch = async function (input, opts = {}) {
   if (url.endsWith(':runQuery')) {
     const q = JSON.parse(opts.body).structuredQuery;
     const coll = q.from[0].collectionId;
-    const ff = q.where.fieldFilter;
+    const ff = q.where && q.where.fieldFilter;
     let rows = [...store.entries()].filter(([k]) => k.startsWith(coll + '/'));
     // Customers: return EVERY customer, so the Worker's own consent check is what's tested.
-    if (coll !== 'customers') rows = rows.filter(([, d]) => decFields(d.fields)[ff.field.fieldPath] === dec(ff.value));
+    if (coll !== 'customers' && ff) rows = rows.filter(([, d]) => decFields(d.fields)[ff.field.fieldPath] === dec(ff.value));
     rows = rows.slice(q.offset || 0, (q.offset || 0) + (q.limit || 1000));
     return json(rows.map(([k, d]) => ({ document: { name: 'projects/test-project/databases/(default)/documents/' + k, fields: d.fields, updateTime: d.updateTime } })));
   }
@@ -323,7 +329,16 @@ check('chosen customers: recorded on the doc', get('newsletters/n3').status === 
 put('newsletters/n5', { subject: 'Nobody', preheader: '', status: 'draft', audience: 'selected', pickedRecipients: [], blocks: [{ id: 't', type: 'text', text: 'Hi' }] });
 ses = [];
 r = await call('/api/newsletter/send', { newsletterId: 'n5' }, admin);
-check('chosen customers: none picked -> nothing sent', r.res.status === 400 && ses.length === 0 && /chosen customers/.test(r.data.error || ''), r.data);
+check('chosen customers: none picked -> nothing sent', r.res.status === 400 && ses.length === 0 && /has an account email/.test(r.data.error || ''), r.data);
+
+// everyone (custom emails): every customer account, at its own account email, once per address
+put('newsletters/n7', { subject: 'Sorry {{customer.firstName}}', preheader: '', status: 'draft', kind: 'custom', audience: 'all', blocks: [{ id: 't', type: 'text', text: 'Our apologies' }] });
+ses = [];
+r = await call('/api/newsletter/send', { newsletterId: 'n7' }, admin);
+const allTo = sent().map(sesMail).map((m) => m.to[0]).sort();
+check('everyone: every customer account, once per address, at the account email', r.res.status === 200 && JSON.stringify(allTo) === JSON.stringify(['ann@example.com', 'attacker@example.com', 'bob@example.com', 'cara@example.com', 'eve@example.com', 'unver@example.com']), allTo);
+check('everyone: includes customers who never opted in to news (an apology is not marketing)', allTo.includes('bob@example.com') && allTo.includes('cara@example.com'));
+check('everyone: never a profile-only address', !allTo.includes('victim@example.com'));
 
 // ---------------------------------------------------------------- unsubscribe
 const unsubPath = unsubUrl ? unsubUrl.replace('https://kauafragrances.co.za', '') : '/api/newsletter/unsubscribe?t=x';
@@ -407,7 +422,7 @@ store.delete('counters/email-blocked');
 ses = [];
 r = await call('/api/send-email', statusMail, admin);
 check('daily cap: send blocked with a clear message', r.res.status === 429 && ses.length === 0 &&
-  r.data.error === 'Daily email limit reached (300). Raise EMAIL_DAILY_LIMIT if this is expected.', r.data);
+  r.data.error === 'Daily email limit reached (300). Raise the daily limit in the admin app (Email tab) if this is expected.', r.data);
 check('daily cap: counted reservation rolled back', get(DAY).count === 300 && get(MONTH).count === 300, [get(DAY), get(MONTH)]);
 check('daily cap: counters/email-blocked recorded', get('counters/email-blocked') && get('counters/email-blocked').at > 0 &&
   /Daily email limit reached \(300\)/.test(get('counters/email-blocked').reason), get('counters/email-blocked'));
@@ -449,7 +464,7 @@ put(MONTH, { count: 3000 });
 ses = [];
 r = await call('/api/send-email', statusMail, admin);
 check('monthly cap: send blocked', r.res.status === 429 && ses.length === 0 &&
-  r.data.error === 'Monthly email limit reached (3000). Raise EMAIL_MONTHLY_LIMIT if this is expected.' && get(MONTH).count === 3000, r.data);
+  r.data.error === 'Monthly email limit reached (3000). Raise the monthly limit in the admin app (Email tab) if this is expected.' && get(MONTH).count === 3000, r.data);
 put(MONTH, { count: 10000 });
 r = await call('/api/send-email', statusMail, admin, 'POST', Object.assign({}, env, { EMAIL_MONTHLY_LIMIT: '99999' }));
 check('monthly cap: hard ceiling (10000)', r.res.status === 429 && ses.length === 0 && /\(10000\)/.test(r.data.error), r.data);
@@ -497,7 +512,7 @@ put('newsletters/n3', nlDoc);
 ses = [];
 r = await call('/api/newsletter/send', { newsletterId: 'n3' }, admin);
 check('newsletter: refused when subscribers > what is left this month', r.res.status === 429 && ses.length === 0 &&
-  r.data.error === 'Not sent: 7 subscribers, but only 5 emails are left this month (2995 of 3000 used). Raise EMAIL_MONTHLY_LIMIT or wait until next month.' &&
+  r.data.error === 'Not sent: 7 subscribers, but only 5 emails are left this month (2995 of 3000 used). Raise the monthly limit in the admin app (Email tab) or wait until next month.' &&
   get('newsletters/n3').status === 'draft' && get(MONTH).count === 2995, r.data);
 check('newsletter: refusal recorded for the admin', /Not sent: 7 subscribers/.test(get('counters/email-blocked').reason), get('counters/email-blocked'));
 
@@ -557,6 +572,47 @@ await cron(runEnv);
 n5 = get('newsletters/n5');
 check('newsletter: paused until tomorrow (no sends over the daily cap)', ses.length === 3 && n5.sendLeaseUntil > Date.now() && /today's email limit \(300\)/.test(n5.sendNote) && get(DAY).count === 300, n5);
 store.delete('newsletters/n5');
+
+// ---------------------------------------------------------------- welcome only after verification
+for (const k of [...store.keys()]) if (/^counters\/email-/.test(k)) store.delete(k);
+store.delete('welcomeSent/c9');
+put('customers/c9', { name: 'Nia Newbie', email: 'newbie@example.com' });
+ses = [];
+r = await call('/api/send-email', { type: 'welcome', to: 'newbie@example.com', name: 'Nia' }, { Authorization: 'Bearer newbie-token' });
+check('welcome: not sent to an unverified account', r.res.status === 200 && r.data.skipped === 'unverified' && ses.length === 0 && !get('welcomeSent/c9'), r.data);
+const vtoken = 'b'.repeat(64);
+const vhash = crypto.createHash('sha256').update(vtoken).digest('hex');
+put('emailVerifications/' + vhash, { uid: 'c9', email: 'newbie@example.com', next: '/account', expiresAt: Date.now() + 3600000, used: false, createdAt: Date.now() });
+r = await call('/api/verify-email', { token: vtoken });
+const welcomeMail = sent().map(sesMail).find((m) => m.to[0] === 'newbie@example.com');
+check('verify-email: verifies the account', r.res.status === 200 && r.data.ok === true && verifiedNow.has('c9') && get('emailVerifications/' + vhash).used === true, r.data);
+check('verify-email: then sends the welcome email (once)', !!welcomeMail && /Nia/.test(welcomeMail.subject + welcomeMail.html) && !!get('welcomeSent/c9'), welcomeMail && welcomeMail.subject);
+const before = ses.length;
+r = await call('/api/verify-email', { token: vtoken });
+r = await call('/api/send-email', { type: 'welcome', to: 'newbie@example.com', name: 'Nia' }, { Authorization: 'Bearer newbie-token' });
+check('welcome: never sent twice (link reopened, old app asking again)', ses.length === before, ses.length - before);
+
+// ---------------------------------------------------------------- caps set from the admin app
+r = await call('/api/email/limits', { daily: 500, monthly: 5000 });
+check('limits: admin only', r.res.status === 403, r.data);
+r = await call('/api/email/limits', { daily: 5000, monthly: 6000 }, admin);
+check('limits: daily above the ceiling refused', r.res.status === 400 && /between 1 and 1000/.test(r.data.error), r.data);
+r = await call('/api/email/limits', { daily: 500, monthly: 400 }, admin);
+check('limits: monthly below daily refused', r.res.status === 400, r.data);
+r = await call('/api/email/limits', { daily: 'lots', monthly: 5000 }, admin);
+check('limits: junk refused', r.res.status === 400, r.data);
+r = await call('/api/email/limits', { daily: 500, monthly: 5000 }, admin);
+check('limits: saved', r.res.status === 200 && get('serverConfig/email').daily === 500 && get('serverConfig/email').monthly === 5000, r.data);
+r = await call('/api/email/usage', null, admin, 'GET');
+check('limits: usage reports the new caps and the ceilings', r.data.dailyLimit === 500 && r.data.monthlyLimit === 5000 && r.data.dailyCeiling === 1000 && r.data.monthlyCeiling === 10000, r.data);
+put(DAY, { count: 300 });
+ses = [];
+r = await call('/api/send-email', statusMail, admin);
+check('limits: the new daily cap takes effect (301st email of the day goes out)', r.res.status === 200 && ses.length === 1, r.data);
+put(DAY, { count: 500 });
+r = await call('/api/send-email', statusMail, admin);
+check('limits: and still stops at the new cap', r.res.status === 429 && /\(500\)/.test(r.data.error || ''), r.data);
+store.delete(DAY);
 
 console.log(failures === 0 ? 'ALL EMAIL TESTS PASSED' : failures + ' EMAIL TEST(S) FAILED');
 process.exit(failures === 0 ? 0 : 1);

@@ -158,7 +158,7 @@ export class AccountComponent {
         const cu = (await getAuthInstance()).currentUser;
         if (cu?.uid) await this.cust.createProfile(cu.uid, this.name, cu.email || this.email, this.newsletter);
         this.verifySent.set(!this.auth.error()); // only claim "sent" if it really was
-        this.emailSvc.welcome(this.email.trim(), this.name.trim());
+        // The welcome email follows once they verify their address (sent by the Worker).
         this.afterAuth();
       }
     }
