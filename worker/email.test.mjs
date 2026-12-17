@@ -201,6 +201,18 @@ let r = await call('/api/send-email', {
 let mail = lastMail();
 check('no template: built-in status email is sent', r.res.status === 200 && mail && mail.subject === 'Your order KF-AAAAA is on its way' &&
   mail.html.includes('KAUĀ&nbsp;FRAGRANCES'), r.data);
+ses = [];
+r = await call('/api/send-email', { type: 'status', status: 'packaged', to: 'ann@example.com', name: 'Ann', reference: 'KF-PPPPP', total: 300 }, admin);
+mail = lastMail();
+check('packed: built-in "order packed" email', r.res.status === 200 && mail && mail.subject === 'Your order KF-PPPPP has been packed' &&
+  /awaiting collection by our courier/.test(mail.html) && /tracking number/.test(mail.html), mail && mail.subject);
+r = await call('/api/send-email', { type: 'status', status: 'packaged', to: 'ann@example.com', name: 'Ann', reference: 'KF-PPPPP' });
+check('packed: admin only', r.res.status === 403, r.data);
+r = await call('/api/send-email', {
+  type: 'status', status: 'shipped', to: 'ann@example.com', name: 'Ann', reference: 'KF-AAAAA', total: 300,
+  courier: 'Courier Guy', trackingNumber: 'TN1', trackingUrl: 'https://track.example/TN1',
+}, admin);
+mail = lastMail();
 check('built-in tracking link works (safeUrl fixed)', mail && mail.html.includes('href="https://track.example/TN1"'), mail && mail.html.slice(0, 200));
 
 // ---------------------------------------------------------------- template used when present
@@ -293,6 +305,25 @@ const n2 = get('newsletters/n2');
 check('newsletter: total failure returns to draft with errors', r.res.status === 502 && n2.status === 'draft' && n2.stats.failed === 2 && n2.sendErrors.length === 1, n2);
 check('newsletter: SES error is readable', /MessageRejected: Email address is not verified/.test(n2.sendErrors[0] || ''), n2.sendErrors);
 sesFail = 0;
+
+// chosen customers: only the picked ones, at their own account email, once per address
+put('newsletters/n3', {
+  subject: 'Hi {{customer.firstName}}', preheader: '', status: 'draft', audience: 'selected',
+  pickedRecipients: [{ uid: 'c2', name: 'Bob Smith' }, { uid: 'x1', name: 'Mallory' }, { uid: 'c1', name: 'Ann Lee' }, { uid: 'c4', name: 'Dup' }, { uid: 'bad/../c5', name: 'Evil' }, { uid: 'nobody', name: 'Ghost' }],
+  blocks: [{ id: 't', type: 'text', text: 'A note just for you' }],
+});
+ses = [];
+r = await call('/api/newsletter/send', { newsletterId: 'n3' }, admin);
+const pickedTo = sent().map(sesMail).map((m) => m.to[0]).sort();
+check('chosen customers: only the picked ones', r.res.status === 200 && JSON.stringify(pickedTo) === JSON.stringify(['ann@example.com', 'attacker@example.com', 'bob@example.com']), pickedTo);
+check('chosen customers: subscribers not picked are not mailed', !pickedTo.includes('eve@example.com'));
+check('chosen customers: mailed at the account email, never a profile email', !pickedTo.includes('victim@example.com'));
+check('chosen customers: greeting uses the picked name', sent().map(sesMail).some((m) => m.subject === 'Hi Bob'), sent().map(sesMail).map((m) => m.subject));
+check('chosen customers: recorded on the doc', get('newsletters/n3').status === 'sent' && get('newsletters/n3').recipients === 3, get('newsletters/n3'));
+put('newsletters/n5', { subject: 'Nobody', preheader: '', status: 'draft', audience: 'selected', pickedRecipients: [], blocks: [{ id: 't', type: 'text', text: 'Hi' }] });
+ses = [];
+r = await call('/api/newsletter/send', { newsletterId: 'n5' }, admin);
+check('chosen customers: none picked -> nothing sent', r.res.status === 400 && ses.length === 0 && /chosen customers/.test(r.data.error || ''), r.data);
 
 // ---------------------------------------------------------------- unsubscribe
 const unsubPath = unsubUrl ? unsubUrl.replace('https://kauafragrances.co.za', '') : '/api/newsletter/unsubscribe?t=x';

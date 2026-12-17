@@ -346,9 +346,11 @@ async function handleSend(request, env) {
     const ref = clip(body.reference, 20) || "KF-";
     const st = body.status === "delivered" ? "delivered"
       : (body.status === "shipped" || body.status === "fulfilled") ? "shipped"
+      : (body.status === "packaged" || body.status === "packed") ? "packed"
       : "paid";
     const subject = st === "paid"
       ? "Payment received — order " + ref
+      : st === "packed" ? "Your order " + ref + " has been packed"
       : st === "delivered" ? "Order " + ref + " delivered" : "Your order " + ref + " is on its way";
     try {
       const given = {
@@ -3127,6 +3129,15 @@ function statusHtml(name, reference, status, total, courier, trackingNumber, tra
       ${trackBlock}
       <p style="margin-top:18px">${BTN(SITE_URL + '/track', 'Track order')}</p>`);
   }
+  if (status === 'packed') {
+    return shell(`
+      <h1 style="font-size:22px;margin:0 0 8px">Your order is packed and ready</h1>
+      <p style="line-height:1.6;color:#3b352f">Hi ${esc(name)},</p>
+      <p style="line-height:1.6;color:#3b352f">Your order <strong>${esc(reference)}</strong> has been packed and is now awaiting collection by our courier.</p>
+      <p style="line-height:1.6;color:#3b352f"><strong>What happens next?</strong> As soon as the courier collects your parcel, we'll send you a dispatch confirmation with your tracking number, so you can follow its progress all the way to your door.</p>
+      <p style="line-height:1.6;color:#3b352f">Thank you for shopping with Kauā Fragrances. If you have any questions, simply reply to this email and we will be happy to help.</p>
+      <p style="margin-top:18px">${BTN(SITE_URL + '/track', 'View order status')}</p>`);
+  }
   if (status === 'delivered') {
     return shell(`
       <h1 style="font-size:22px;margin:0 0 8px">Delivered 🖤</h1>
@@ -3369,8 +3380,45 @@ async function verifyUnsubscribeToken(env, token) {
   return safeEqual(want, m[2]) ? uid : null;
 }
 
+const MAX_PICKED = 500;
+
+/**
+ * Customers the admin picked by hand (newsletters/{id}.audience === "selected").
+ * Each is mailed at the email on their own account (never an address typed into a profile),
+ * one email per address. Names come from what the admin app stored with the pick.
+ */
+async function pickedAudience(fs, nl) {
+  const picked = Array.isArray(nl.pickedRecipients) ? nl.pickedRecipients.slice(0, MAX_PICKED) : [];
+  const want = [];
+  const seenUid = new Set();
+  for (const p of picked) {
+    const uid = String((p && p.uid) || "");
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid) || seenUid.has(uid)) continue;
+    seenUid.add(uid);
+    want.push({ uid: uid, name: String((p && p.name) || "").trim().slice(0, 80) });
+  }
+  if (!want.length) return [];
+  const users = await fs.getUsersByIds(want.map(function (r) { return r.uid; }));
+  const out = [];
+  const taken = new Set();
+  for (const r of want) {
+    const u = users.get(r.uid);
+    const email = u && !u.disabled ? String(u.email || "").trim().toLowerCase() : "";
+    if (!email || email.length > 200 || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || taken.has(email)) continue;
+    taken.add(email);
+    out.push({ uid: r.uid, email: email, name: r.name || String(u.displayName || "").trim().slice(0, 80) });
+  }
+  return out;
+}
+
+/** Who a newsletter goes to: the customers picked for it, else everyone who opted in. */
+async function newsletterAudience(fs, nl) {
+  if (nl && nl.audience === "selected") return await pickedAudience(fs, nl);
+  return await subscriberAudience(fs);
+}
+
 /** Customers who opted in (customers/{uid}.newsletter === true), one per email. */
-async function newsletterAudience(fs) {
+async function subscriberAudience(fs) {
   const out = [];
   const seen = new Set();
   const page = 500;
@@ -3448,7 +3496,7 @@ async function startNewsletter(env, id, scheduledRun) {
 
   let audience;
   try {
-    audience = await newsletterAudience(fs);
+    audience = await newsletterAudience(fs, nl);
   } catch (e) {
     throw httpError(503, "Could not load the subscriber list. Nothing was sent.");
   }
@@ -3456,7 +3504,9 @@ async function startNewsletter(env, id, scheduledRun) {
     if (nl.status === "scheduled") {
       await fs.patch("newsletters/" + id, { status: "draft", recipients: 0, updatedAt: Date.now() }).catch(function () {});
     }
-    throw httpError(400, "There are no subscribers yet. Nothing was sent.");
+    throw httpError(400, nl.audience === "selected"
+      ? "None of the chosen customers has an account email we can send to. Nothing was sent."
+      : "There are no subscribers yet. Nothing was sent.");
   }
 
   let allow;
@@ -3519,7 +3569,7 @@ async function continueNewsletter(env, fs, id) {
   }
   let audience;
   try {
-    audience = await newsletterAudience(fs);
+    audience = await newsletterAudience(fs, nl);
   } catch (e) {
     return null; // the lease runs out and the next cron tries again
   }
