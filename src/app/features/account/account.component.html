@@ -84,12 +84,44 @@
                 @for (o of cust.orders(); track o.id) {
                   <li class="hist-item">
                     <div class="hist-row">
-                      <div class="hist-id"><span class="hist-ref">{{ o.reference }}</span><span class="hist-date">{{ date(o.createdAt) }}</span></div>
+                      <button type="button" class="hist-id hist-toggle" (click)="toggleOrder(o.id)"
+                              [attr.aria-expanded]="openOrder() === o.id" [attr.aria-controls]="'od-' + o.id"
+                              [attr.aria-label]="'Order ' + o.reference + ', show what was ordered'">
+                        <span class="hist-ref">{{ o.reference }}</span><span class="hist-date">{{ date(o.createdAt) }}</span>
+                        <span class="hist-more">{{ openOrder() === o.id ? 'Hide details' : 'View details' }}
+                          <app-icon class="hist-chev" [class.open]="openOrder() === o.id" name="chevron-right" [size]="14" /></span>
+                      </button>
                       <span class="status-pill" [attr.data-status]="o.status">{{ o.status }}</span>
                       <span class="hist-total">{{ price(o.total) }}</span>
                       <a class="btn small" routerLink="/track" [queryParams]="{ ref: o.reference, email: auth.user()?.email }"
                          [attr.aria-label]="'Track order ' + o.reference">Track</a>
                     </div>
+                    @if (openOrder() === o.id) {
+                      <div class="hist-detail" [id]="'od-' + o.id">
+                        <ul class="hist-lines">
+                          @for (i of o.items; track $index) {
+                            <li>
+                              <span class="hist-qty">{{ i.qty }} ×</span>
+                              <span class="hist-name">{{ i.name }}@if (i.size) { <span class="hist-size"> · {{ i.size }}</span> }</span>
+                              <span class="hist-amt">{{ i.isGift ? 'Free gift' : price(lineTotal(i)) }}</span>
+                            </li>
+                          }
+                        </ul>
+                        <dl class="hist-sums">
+                          <div><dt>Items</dt><dd>{{ price(itemsTotal(o)) }}</dd></div>
+                          @if (o.discountAmount) {
+                            <div><dt>Discount{{ o.discountLabel ? ' (' + o.discountLabel + ')' : '' }}</dt><dd>−{{ price(o.discountAmount) }}</dd></div>
+                          }
+                          <div><dt>{{ o.deliveryMethod === 'collection' ? 'Collection' : 'Delivery' }}</dt><dd>{{ o.deliveryFee ? price(o.deliveryFee) : 'Free' }}</dd></div>
+                          <div class="hist-grand"><dt>Total{{ o.paidAt ? ' paid' : '' }}</dt><dd>{{ price(o.total) }}</dd></div>
+                        </dl>
+                        <p class="hist-meta">
+                          @if (o.deliveryMethod === 'collection') { Collection from the shop }
+                          @else if (addressText(o.delivery)) { Delivered to {{ addressText(o.delivery) }} }
+                          @if (o.paidAt) { <br>Paid {{ date(o.paidAt) }}{{ o.paymentMethod === 'yoco' ? ' by card' : '' }} }
+                        </p>
+                      </div>
+                    }
                     @if (o.courier || o.trackingNumber) {
                       <div class="hist-ship">
                         <app-icon name="package" [size]="14" />

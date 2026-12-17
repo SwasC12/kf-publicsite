@@ -35,6 +35,17 @@ export class AccountComponent {
   delivery: Address = emptyAddress();
   sameAsBilling = false;
   readonly saved = signal(false);
+
+  // Order history: tap an order to see its items and totals.
+  readonly openOrder = signal<string | null>(null);
+  toggleOrder(id: string): void { this.openOrder.update((cur) => (cur === id ? null : id)); }
+  lineTotal(i: { price: number; qty: number }): number { return (Number(i.price) || 0) * (Number(i.qty) || 0); }
+  itemsTotal(o: { subtotal?: number | null; items: { price: number; qty: number }[] }): number {
+    return o.subtotal != null ? Number(o.subtotal) : o.items.reduce((s, i) => s + this.lineTotal(i), 0);
+  }
+  addressText(a: { line1?: string; line2?: string; city?: string; province?: string; postalCode?: string } | null | undefined): string {
+    return a ? [a.line1, a.line2, a.city, a.province, a.postalCode].filter((x) => !!(x && String(x).trim())).join(', ') : '';
+  }
   readonly resetSent = signal(false);
   readonly verifySent = signal(false);
   readonly verifyPending = signal(false);

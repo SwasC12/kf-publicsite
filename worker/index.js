@@ -1249,6 +1249,15 @@ function publicOrder(order) {
     trackingUrl: order.trackingUrl || null,
     deliveryMethod: order.deliveryMethod || "delivery",
     paymentMethod: order.paymentMethod || "yoco",
+    // The full breakdown, so the customer's order history matches their receipt.
+    subtotal: order.subtotal == null ? null : Number(order.subtotal) || 0,
+    deliveryFee: Number(order.deliveryFee) || 0,
+    discountAmount: Number(order.discountAmount) || 0,
+    discountLabel: discountLabel(order) || null,
+    delivery: order.deliveryMethod === "collection" || !order.delivery ? null : {
+      line1: String(order.delivery.line1 || ""), line2: String(order.delivery.line2 || ""), city: String(order.delivery.city || ""),
+      province: String(order.delivery.province || ""), postalCode: String(order.delivery.postalCode || ""),
+    },
     items: (order.items || []).map(function (i) {
       return {
         productId: i.productId,

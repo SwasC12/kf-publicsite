@@ -1133,6 +1133,25 @@ input[readonly] { background: var(--surface-2); }
 @media (min-width: 600px) {
   .hist-row { grid-template-columns: minmax(0, 1fr) auto 90px auto; grid-template-areas: "id status total track"; }
 }
+/* Order history: the reference/date is a button that opens the order's details */
+.hist-toggle { background: none; border: 0; padding: 0; margin: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; min-height: var(--tap); }
+.hist-more { flex-basis: 100%; display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-xs); color: var(--gold-ink); font-weight: 600; }
+.hist-chev { display: inline-flex; transform: rotate(90deg); transition: transform 0.2s; }
+.hist-chev.open { transform: rotate(-90deg); }
+.hist-detail { padding: 0 0 var(--s-4); }
+.hist-lines { list-style: none; margin: 0 0 var(--s-3); padding: 0; }
+.hist-lines li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--s-2); padding: 6px 0; border-bottom: 1px dashed var(--line); font-size: var(--fs-sm); }
+.hist-qty { color: var(--ink-dim); font-variant-numeric: tabular-nums; }
+.hist-name { overflow-wrap: anywhere; }
+.hist-size { color: var(--ink-dim); }
+.hist-amt { font-variant-numeric: tabular-nums; text-align: right; }
+.hist-sums { margin: 0; font-size: var(--fs-sm); }
+.hist-sums div { display: flex; justify-content: space-between; gap: var(--s-3); padding: 3px 0; }
+.hist-sums dt { color: var(--ink-dim); }
+.hist-sums dd { margin: 0; font-variant-numeric: tabular-nums; }
+.hist-sums .hist-grand { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 8px; font-weight: 700; }
+.hist-sums .hist-grand dt { color: var(--ink); }
+.hist-meta { margin: var(--s-3) 0 0; font-size: var(--fs-xs); color: var(--ink-dim); line-height: 1.6; }
 .hist-ref { font-family: var(--display); font-weight: 700; letter-spacing: 0.06em; font-size: var(--fs-sm); }
 .hist-date { color: var(--ink-dim); font-size: var(--fs-xs); }
 .hist-ship { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; font-size: var(--fs-xs); padding: 0 0 var(--s-3); color: var(--ink-dim); }

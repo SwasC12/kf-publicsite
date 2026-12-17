@@ -122,6 +122,8 @@ export interface Order {
   subtotal?: number;
   discountCode?: string;
   discountAmount?: number;
+  /** Code or promotion name behind discountAmount (order history). */
+  discountLabel?: string | null;
   /** Delivery fee a promotion waived. */
   deliveryDiscount?: number;
   /** The promotion applied (one discount per sale). */
